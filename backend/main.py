@@ -12,6 +12,7 @@ import os
 import re
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Annotated, Any, Optional
 
@@ -54,6 +55,16 @@ from backend.app.conversation_logger import (
 from backend.app.dynamodb_state_repository import DynamoDBStateRepository
 from backend.app.file_input_budget import validate_file_input_size
 from backend.app.file_inputs import FileInputsClient, FileUploadError
+from backend.app.file_registry import (
+    DynamoDBFileRegistry,
+    FileRecord,
+    FileRegistry,
+    InMemoryFileRegistry,
+    UploadedPdf,
+    UploadFlights,
+    record_expiry,
+    registry_scope,
+)
 from backend.app.greeting import maybe_prepend_greeting
 from backend.app.llm_client import (
     _WHATSAPP_SPLIT_INSTRUCTIONS,
@@ -62,6 +73,7 @@ from backend.app.llm_client import (
     LLMClient,
     LLMServiceError,
     expand_query_with_context,
+    is_file_rejected_error,
 )
 from backend.app.message_buffer import (
     acquire_and_flush_buffer,
@@ -263,6 +275,25 @@ llm_client = LLMClient()
 s3_client = S3Client()
 file_inputs_client = FileInputsClient()
 
+
+def _build_file_registry() -> FileRegistry:
+    """Create the registry of reusable OpenAI files for the state backend."""
+    if isinstance(state_repository, DynamoDBStateRepository):
+        return DynamoDBFileRegistry(
+            state_repository.table,
+            scope=registry_scope(file_inputs_client.api_key, s3_client.bucket_name),
+            key_prefix=settings.dynamodb_state_key_prefix,
+        )
+    return InMemoryFileRegistry()
+
+
+file_registry = _build_file_registry()
+upload_flights = UploadFlights()
+FILE_REGISTRY_TIMEOUT_SECONDS = 0.5
+# A timed-out call keeps its thread until boto3 gives up. Separate threads keep a
+# stalled registry from using up the ones that S3 and OpenAI calls need.
+file_registry_executor = ThreadPoolExecutor(4, thread_name_prefix="file-registry")
+
 # Conversation logger (lazy, gated by settings flag)
 conversation_logger: Optional[ConversationLogger] = None
 if settings.conversation_logging_enabled:
@@ -379,6 +410,102 @@ async def _cleanup_file(
         request_id,
         outcome,
     )
+
+
+async def _registry_call(
+    deadline: RequestDeadline, function: Any, *args: Any
+) -> tuple[bool, Any]:
+    """Run a registry operation; its failure must never fail the question.
+
+    Returns:
+        Whether the registry answered, and its result.
+    """
+    timeout = min(FILE_REGISTRY_TIMEOUT_SECONDS, deadline.remaining_work_seconds())
+    try:
+        async with asyncio.timeout(timeout):
+            loop = asyncio.get_running_loop()
+            return True, await loop.run_in_executor(
+                file_registry_executor, function, *args
+            )
+    except Exception as error:
+        logger.warning(
+            "File Input registry unavailable: error_type=%s", type(error).__name__
+        )
+        return False, None
+
+
+async def _upload_datasheet(
+    deadline: RequestDeadline,
+    client: FileInputsClient,
+    ruta_s3: str,
+    pdf_bytes: bytes,
+    is_registry_available: bool,
+    rejected_file_id: Optional[str] = None,
+) -> UploadedPdf:
+    """Upload a PDF once per version, sharing it with other questions.
+
+    Args:
+        deadline: Request deadline that bounds every step.
+        client: OpenAI Files client.
+        ruta_s3: S3 key the bytes were downloaded from.
+        pdf_bytes: Validated PDF bytes, with their ETag when S3 reported it.
+        is_registry_available: False to upload a file only this question uses.
+        rejected_file_id: File that OpenAI no longer accepts, never returned.
+
+    Returns:
+        The file to use in the File Input request.
+    """
+    filename = ruta_s3.split("/")[-1] if "/" in ruta_s3 else ruta_s3
+    etag = getattr(pdf_bytes, "etag", None)
+    if not etag or not is_registry_available:
+        file_id = await _bounded(deadline, "file_upload", client.upload_pdf, pdf_bytes, filename, pass_timeout=True)  # fmt: skip
+        return UploadedPdf(file_id, is_shared=False, is_reused=False)
+
+    flight_key = (ruta_s3, etag)
+    uploaded: Optional[UploadedPdf] = None
+    while True:
+        flight, is_leader = upload_flights.join(flight_key)
+        if is_leader:
+            break
+        # Keep half of the time for our own upload in case the shared one stalls.
+        try:
+            async with asyncio.timeout(deadline.remaining_work_seconds() / 2):
+                shared = await asyncio.wrap_future(flight)
+        except TimeoutError:
+            break
+        if shared is not None and shared.file_id != rejected_file_id:
+            return shared
+        # That upload failed or was cancelled: agree on a single new one.
+
+    try:
+        # Another question may have uploaded this version during our download.
+        _, record = await _registry_call(deadline, file_registry.get, ruta_s3)
+        if (
+            record is not None
+            and record.etag == etag
+            and record.file_id != rejected_file_id
+        ):
+            uploaded = UploadedPdf(record.file_id, is_shared=True, is_reused=True)
+            return uploaded
+
+        uploaded_at = time.time()
+        file_id = await _bounded(deadline, "file_upload", client.upload_pdf, pdf_bytes, filename, pass_timeout=True)  # fmt: skip
+        uploaded = UploadedPdf(file_id, is_shared=True, is_reused=False)
+        await _registry_call(
+            deadline,
+            file_registry.put,
+            ruta_s3,
+            FileRecord(
+                etag=etag,
+                file_id=file_id,
+                size_bytes=len(pdf_bytes),
+                expires_at=record_expiry(uploaded_at, settings.openai_file_ttl_seconds),
+            ),
+        )
+        return uploaded
+    finally:
+        if is_leader:
+            upload_flights.finish(flight_key, uploaded)
 
 
 def _fire_conversation_log(
@@ -858,9 +985,24 @@ async def _process_leer_ficha_tecnica(
             )
             raise ValueError("Failed to search catalog") from e
 
+    # Reuse the file of an earlier question only if S3 still has that version
+    is_registry_available, record = await _registry_call(
+        deadline, file_registry.get, ruta_s3
+    )
+
     # Download PDF from S3
     try:
-        pdf_bytes = await _download_pdf(deadline, s3_client, ruta_s3)
+        if record is None:
+            pdf_bytes = await _download_pdf(deadline, s3_client, ruta_s3)
+        else:
+            pdf_bytes = await _bounded(
+                deadline,
+                "s3_download",
+                s3_client.download_pdf_if_changed,
+                ruta_s3,
+                record.etag,
+                pass_timeout=True,
+            )
     except S3DownloadError:
         # Fallback: if direct download fails, search catalog using other parameters
         logger.info(
@@ -912,39 +1054,65 @@ async def _process_leer_ficha_tecnica(
             # No categoria to search with, re-raise original error
             raise
 
-    # Generate filename from ruta_s3
-    filename = ruta_s3.split("/")[-1] if "/" in ruta_s3 else ruta_s3
-
+    # No bytes means that S3 confirmed the version already uploaded to OpenAI
+    is_unchanged = pdf_bytes is None
     validate_file_input_size(
-        file_size_bytes=len(pdf_bytes),
+        file_size_bytes=record.size_bytes if is_unchanged else len(pdf_bytes),
         max_file_size_bytes=settings.context_file_input_max_bytes,
     )
 
-    # Upload PDF to OpenAI
-    file_id = await _bounded(
-        deadline,
-        "file_upload",
-        file_inputs_client.upload_pdf,
-        pdf_bytes,
-        filename,
-        pass_timeout=True,
-    )
+    if is_unchanged:
+        uploaded = UploadedPdf(record.file_id, is_shared=True, is_reused=True)
+    else:
+        uploaded = await _upload_datasheet(
+            deadline, file_inputs_client, ruta_s3, pdf_bytes, is_registry_available
+        )
 
-    # Second LLM call with file
-    try:
-        llm_response = await _bounded(
+    async def answer() -> LLMResponse:
+        """Run the second LLM call, which counts tokens before answering."""
+        return await _bounded(
             deadline,
             "file_llm",
             llm_client.get_llm_response_with_file,
             message=user_message,
-            file_id=file_id,
+            file_id=uploaded.file_id,
             session_id=session_id,
             system_prompt=system_prompt,
             pass_timeout=True,
         )
+
+    try:
+        try:
+            llm_response = await answer()
+        except Exception as error:
+            if not uploaded.is_reused or not is_file_rejected_error(error):
+                raise
+            # OpenAI no longer has the reused file: upload it again, once
+            logger.info("File Input reused file rejected: action=upload_again")
+            rejected_file_id = uploaded.file_id
+            await _registry_call(
+                deadline, file_registry.forget, ruta_s3, rejected_file_id
+            )
+            pdf_bytes = await _download_pdf(deadline, s3_client, ruta_s3)
+            validate_file_input_size(
+                file_size_bytes=len(pdf_bytes),
+                max_file_size_bytes=settings.context_file_input_max_bytes,
+            )
+            uploaded = await _upload_datasheet(
+                deadline,
+                file_inputs_client,
+                ruta_s3,
+                pdf_bytes,
+                is_registry_available,
+                rejected_file_id,
+            )
+            llm_response = await answer()
         return llm_response, [ruta_s3]
     finally:
-        await _cleanup_file(file_inputs_client, file_id, deadline, request_id)
+        if not uploaded.is_shared:
+            await _cleanup_file(
+                file_inputs_client, uploaded.file_id, deadline, request_id
+            )
 
 
 # Alias for backward compatibility with tests

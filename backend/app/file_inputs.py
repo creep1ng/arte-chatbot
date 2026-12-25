@@ -67,6 +67,8 @@ class FileInputsClient:
     ) -> str:
         """Upload a PDF file to OpenAI Files API with purpose="user_data".
 
+        OpenAI deletes the file by itself after ``openai_file_ttl_seconds``.
+
         Args:
             pdf_bytes: Raw bytes of the PDF file.
             filename: Name for the file (e.g., "jinko-tiger-pro-460w.pdf").
@@ -107,6 +109,10 @@ class FileInputsClient:
             response = request_client.files.create(
                 file=file_obj,
                 purpose="user_data",
+                expires_after={
+                    "anchor": "created_at",
+                    "seconds": settings.openai_file_ttl_seconds,
+                },
             )
 
             file_id = response.id

@@ -6,6 +6,8 @@ PDF files containing technical product datasheets.
 
 import logging
 import os
+import threading
+import time
 from typing import Any, Optional
 
 import boto3
@@ -16,6 +18,13 @@ from botocore.exceptions import ClientError, NoCredentialsError
 from backend.app.config import settings
 
 logger = logging.getLogger(__name__)
+
+# botocore fixes timeouts per client, so bounded calls share one client per step.
+# A call uses the largest step that does not exceed its own timeout.
+_TIMEOUT_STEPS_SECONDS = (1.0, 1.6, 2.5, 4.0, 6.3, 10.0, 16.0, 25.0, 40.0, 63.0, 100.0)
+# Bounded calls make a single attempt, so they must not start on a connection
+# that S3 closed while Lambda was frozen. Same idle limit as httpx's default.
+_MAX_IDLE_CONNECTION_SECONDS = 5.0
 
 
 def _build_s3_client_kwargs(
@@ -40,10 +49,20 @@ class S3DownloadError(Exception):
     pass
 
 
+class S3NotModified(Exception):
+    """Raised when a conditional download finds the known version unchanged."""
+
+
 class S3UploadError(Exception):
     """Raised when S3 upload operations fail."""
 
     pass
+
+
+class DownloadedPdf(bytes):
+    """Object bytes that remember which S3 version (ETag) they came from."""
+
+    etag: Optional[str] = None
 
 
 class S3Client:
@@ -94,6 +113,8 @@ class S3Client:
             logger.warning("AWS_BUCKET_NAME not configured")
 
         self._client = None
+        self._bounded_clients: dict[float, tuple[BaseClient, float]] = {}
+        self._bounded_clients_lock = threading.Lock()
 
     @property
     def client(self):
@@ -114,9 +135,27 @@ class S3Client:
         return self._client
 
     def _client_for_timeout(self, timeout_seconds: Optional[float]) -> BaseClient:
-        """Return the shared client or a one-attempt request-scoped client."""
+        """Return a shared client; bounded ones never exceed the given timeout."""
         if timeout_seconds is None:
             return self.client
+        step = max(
+            (step for step in _TIMEOUT_STEPS_SECONDS if step <= timeout_seconds),
+            default=None,
+        )
+        if step is None:
+            return self._build_bounded_client(timeout_seconds)
+        with self._bounded_clients_lock:
+            now = time.time()
+            client, used_at = self._bounded_clients.get(step, (None, now))
+            if client is None:
+                client = self._build_bounded_client(step)
+            elif not 0 <= now - used_at <= _MAX_IDLE_CONNECTION_SECONDS:
+                client.close()  # Drops idle connections; the client stays usable.
+            self._bounded_clients[step] = (client, now)
+            return client
+
+    def _build_bounded_client(self, timeout_seconds: float) -> BaseClient:
+        """Build a one-attempt client whose phase timeouts are capped."""
         return boto3.client(
             "s3",
             **_build_s3_client_kwargs(
@@ -143,11 +182,39 @@ class S3Client:
                     Example: "paneles/jinko-tiger-pro-460w.pdf"
 
         Returns:
-            Raw bytes of the PDF file.
+            Raw bytes of the PDF file. They carry the ETag when S3 reports it.
 
         Raises:
             S3DownloadError: If the download fails.
         """
+        return self._get_pdf(s3_key, timeout_seconds)
+
+    def download_pdf_if_changed(
+        self, s3_key: str, etag: str, timeout_seconds: Optional[float] = None
+    ) -> Optional[bytes]:
+        """Download a PDF only when its current version is not ``etag``.
+
+        Args:
+            s3_key: The S3 key (path) to the PDF file.
+            etag: ETag of the version already known.
+            timeout_seconds: Time available for the request.
+
+        Returns:
+            None when the PDF is unchanged, otherwise the bytes of the new version.
+
+        Raises:
+            S3DownloadError: If the check or the download fails.
+        """
+        try:
+            return self._get_pdf(s3_key, timeout_seconds, IfNoneMatch=etag)
+        except S3NotModified:
+            logger.info("S3 object unchanged since last upload")
+            return None
+
+    def _get_pdf(
+        self, s3_key: str, timeout_seconds: Optional[float], **conditions: str
+    ) -> bytes:
+        """Get and validate an object, optionally with S3 request conditions."""
         if not self.bucket_name:
             raise S3DownloadError("S3 bucket name not configured")
 
@@ -159,13 +226,16 @@ class S3Client:
             )
             logger.info("Downloading S3 object: %s/%s", self.bucket_name, s3_key)
             request_client = self._client_for_timeout(timeout_seconds)
-            response = request_client.get_object(Bucket=self.bucket_name, Key=s3_key)
+            response = request_client.get_object(
+                Bucket=self.bucket_name, Key=s3_key, **conditions
+            )
             content_length = response.get("ContentLength")
             if content_length and content_length > settings.max_pdf_bytes:
                 raise S3DownloadError(
                     f"S3 object exceeds max PDF size: {s3_key} ({content_length} bytes)"
                 )
-            pdf_bytes = response["Body"].read()
+            pdf_bytes = DownloadedPdf(response["Body"].read())
+            pdf_bytes.etag = response.get("ETag")
             if len(pdf_bytes) > settings.max_pdf_bytes:
                 raise S3DownloadError(
                     f"S3 object exceeds max PDF size: {s3_key} ({len(pdf_bytes)} bytes)"
@@ -180,6 +250,9 @@ class S3Client:
             logger.info("Downloaded %d bytes from %s", len(pdf_bytes), s3_key)
             return pdf_bytes
         except ClientError as e:
+            metadata = e.response.get("ResponseMetadata", {})
+            if conditions and metadata.get("HTTPStatusCode") == 304:
+                raise S3NotModified from None
             error_code = e.response.get("Error", {}).get("Code", "Unknown")
             logger.error("S3 client error (%s): %s", error_code, e)
             if error_code == "NoSuchKey":

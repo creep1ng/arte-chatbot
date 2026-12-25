@@ -102,6 +102,15 @@ class Settings(BaseSettings):
         le=120.0,
         description="Timeout for OpenAI API calls in seconds",
     )
+    openai_file_ttl_seconds: int = Field(
+        default=60 * 60,
+        ge=60 * 60,
+        le=30 * 24 * 60 * 60,
+        description=(
+            "Lifetime of catalog PDFs uploaded to OpenAI, deleted there on expiry. "
+            "OpenAI accepts from 1 hour to 30 days"
+        ),
+    )
 
     # AWS
     aws_access_key_id: Optional[str] = Field(
