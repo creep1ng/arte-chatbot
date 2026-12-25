@@ -132,6 +132,7 @@ Operators do not set these directly in GitHub. Terraform creates them on the Lam
 | `SESSION_TTL_SECONDS` | Lambda env var | `2592000` | TTL for persisted session/turn/token items. |
 | `BUFFER_TTL_SECONDS` | Lambda env var | `86400` | TTL for multi-message buffer and polling items. |
 | `RATE_LIMIT_TTL_SECONDS` | Lambda env var | `86400` | TTL for shared rate-limit counter rows. |
+| `OPENAI_FILE_TTL_SECONDS` | Optional Lambda env var | `3600` | Time OpenAI keeps an uploaded catalog PDF for reuse before deleting it (default and minimum: 1 hour). |
 | `LAMBDA_TIMEOUT_SECONDS` | Lambda env var | `25` | App-side timeout budget aligned below API Gateway/Lambda timeout. |
 | `ALLOWED_CORS_ORIGINS` | Lambda env var | `https://app.example.com,https://admin.example.com` | Browser origins allowed in production. No wildcard. |
 | `PUBLIC_API_URL` | Lambda env var | `https://chatbot.artesolutions.com.co` | Public API URL advertised to clients after cutover. |

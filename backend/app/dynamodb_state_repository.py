@@ -56,6 +56,11 @@ class DynamoDBStateRepository:
         self._buffer_ttl_seconds = buffer_ttl_seconds
         self._rate_ttl_seconds = rate_ttl_seconds
 
+    @property
+    def table(self) -> Any:
+        """Return the state table, shared with other registries of this process."""
+        return self._table
+
     def get_session(self, session_id: str, max_turns: int = 20) -> SessionState:
         """Return persisted session state or an empty state for cold starts."""
         if max_turns < 1:

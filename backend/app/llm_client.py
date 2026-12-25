@@ -142,6 +142,16 @@ class LLMServiceError(Exception):
     pass
 
 
+def is_file_rejected_error(error: BaseException) -> bool:
+    """Return whether OpenAI refused a File Input request as sent.
+
+    A missing or expired file is reported as 404 or 400. The provider error is
+    read from the exception context, so its body is never logged or exposed.
+    """
+    provider_error = error.__cause__ or error.__context__
+    return getattr(provider_error, "status_code", None) in {400, 404}
+
+
 class LLMClient:
     """Client for interacting with OpenAI Responses API."""
 

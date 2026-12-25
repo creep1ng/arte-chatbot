@@ -5,6 +5,7 @@ Tests the S3 client for downloading technical datasheets from AWS S3.
 """
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch, MagicMock
 
 import pytest
@@ -115,6 +116,44 @@ class TestS3DownloadPdf:
         assert config.connect_timeout == 2.5
         assert config.read_timeout == 2.5
         assert config.retries["total_max_attempts"] == 1
+
+    @patch("backend.app.s3_client.boto3")
+    def test_bounded_downloads_share_clients_within_their_timeout(
+        self, mock_boto3: MagicMock
+    ) -> None:
+        mock_boto3.client.side_effect = lambda *_, **__: MagicMock()
+        client = S3Client(bucket_name="test-bucket")
+
+        shared = {id(client._client_for_timeout(t)) for t in (16.0, 19.9, 17.3)}
+        assert len(shared) == 1 and mock_boto3.client.call_count == 1
+
+        for timeout in (0.4, 1.0, 3.9, 7.0, 24.9, 500.0):
+            mock_boto3.client.reset_mock()
+            S3Client(bucket_name="test-bucket")._client_for_timeout(timeout)
+            config = mock_boto3.client.call_args.kwargs["config"]
+            assert max(config.connect_timeout, config.read_timeout) <= timeout
+            assert config.retries["total_max_attempts"] == 1
+
+    @patch("backend.app.s3_client.boto3")
+    def test_bounded_client_is_built_once_across_threads(
+        self, mock_boto3: MagicMock
+    ) -> None:
+        client = S3Client(bucket_name="test-bucket")
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(client._client_for_timeout, [20.0] * 32))
+        assert mock_boto3.client.call_count == 1
+
+    @patch("backend.app.s3_client.time.time")
+    @patch("backend.app.s3_client.boto3")
+    def test_idle_connections_are_dropped_before_a_single_attempt(
+        self, mock_boto3: MagicMock, mock_time: MagicMock
+    ) -> None:
+        client = S3Client(bucket_name="test-bucket")
+        for now, closes in ((100.0, 0), (104.0, 0), (400.0, 1), (401.0, 1)):
+            mock_time.return_value = now
+            client._client_for_timeout(20.0)
+            assert mock_boto3.client.return_value.close.call_count == closes
+        assert mock_boto3.client.call_count == 1
 
     @patch("backend.app.s3_client.boto3")
     def test_download_pdf_file_not_found(self, mock_boto3: MagicMock) -> None:
