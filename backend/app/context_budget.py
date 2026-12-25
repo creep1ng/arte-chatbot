@@ -3,18 +3,25 @@
 import json
 import logging
 import math
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Protocol, Sequence
 
 from backend.app.context_budget_config import ContextBudgetConfig
 from backend.app.model_capabilities import get_model_capabilities
 from backend.app.token_counter import (
+    MAX_LOAD_SECONDS,
     TOKEN_COUNTER_LOAD_ERRORS,
     TiktokenTokenCounter,
     TokenCounter,
 )
 
 logger = logging.getLogger(__name__)
+
+# Threads for selecting history, which can block on the state store or the
+# tokenizer. On the asyncio default pool, conversation logs that hang would hold
+# up every chat.
+context_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="context")
 
 _REQUEST_FRAMING_TOKENS = 16
 _TURN_FRAMING_TOKENS = 8
@@ -109,6 +116,7 @@ def select_history(
     tools: Sequence[dict[str, Any]],
     current_message: str,
     token_counter: TokenCounter | None = None,
+    tokenizer_timeout_seconds: float = MAX_LOAD_SECONDS,
 ) -> SelectedContext:
     """Select the newest contiguous suffix of complete turns that fits."""
     capabilities = get_model_capabilities(model)
@@ -116,8 +124,17 @@ def select_history(
         return _closed_decision(model, len(turns), "unknown_model")
 
     try:
-        counter = token_counter or TiktokenTokenCounter(capabilities.encoding)
-    except TOKEN_COUNTER_LOAD_ERRORS:
+        counter = token_counter or TiktokenTokenCounter(
+            capabilities.encoding, tokenizer_timeout_seconds
+        )
+    except TOKEN_COUNTER_LOAD_ERRORS as error:
+        logger.warning(
+            "Conversation history dropped: tokenizer unavailable encoding=%s "
+            "dropped_turns=%d error_type=%s",
+            capabilities.encoding,
+            len(turns),
+            type(error).__name__,
+        )
         return _closed_decision(
             model,
             len(turns),

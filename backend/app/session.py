@@ -18,7 +18,7 @@ from backend.app.state_repository import (
     ChatTurn as RepositoryChatTurn,
     TokenTotals as RepositoryTokenTotals,
 )
-from backend.app.token_counter import TokenCounter
+from backend.app.token_counter import MAX_LOAD_SECONDS, TokenCounter
 
 
 class ChatTurn(BaseModel):
@@ -210,6 +210,7 @@ class SessionManager:
         tools: list[dict[str, object]],
         current_message: str,
         token_counter: Optional[TokenCounter] = None,
+        tokenizer_timeout_seconds: float = MAX_LOAD_SECONDS,
     ) -> SelectedContext:
         """Return the newest complete history turns that fit the token budget."""
         return select_history(
@@ -220,6 +221,7 @@ class SessionManager:
             tools=tools,
             current_message=current_message,
             token_counter=token_counter,
+            tokenizer_timeout_seconds=tokenizer_timeout_seconds,
         )
 
     def get_context_candidates(self, session_id: str) -> List[ChatTurn]:

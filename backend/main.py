@@ -46,6 +46,7 @@ from pydantic import BaseModel, Field
 from backend.app.auth import api_key_principal, verify_api_key
 from backend.app.catalog import CatalogError, get_catalog
 from backend.app.config import settings
+from backend.app.context_budget import context_pool
 from backend.app.conversation_logger import (
     ConversationLogEntry,
     ConversationLogger,
@@ -1076,13 +1077,18 @@ async def _process_chat_message(
 
     source_docs: list[SourceDocument] = []
 
-    context_selection = session_manager.get_budgeted_context(
-        session_id=session_id,
-        model=llm_client.model,
-        config=settings.context_budget_config(),
-        system_prompt=system_prompt_with_profile,
-        tools=get_tool_definitions(),
-        current_message=expanded_query,
+    # In a thread: loading the tokenizer can block, which must not stop /health.
+    context_selection = await asyncio.get_running_loop().run_in_executor(
+        context_pool,
+        lambda: session_manager.get_budgeted_context(
+            session_id=session_id,
+            model=llm_client.model,
+            config=settings.context_budget_config(),
+            system_prompt=system_prompt_with_profile,
+            tools=get_tool_definitions(),
+            current_message=expanded_query,
+            tokenizer_timeout_seconds=deadline.remaining_work_seconds(),
+        ),
     )
     context_string = context_selection.context
     decision = context_selection.decision

@@ -8,9 +8,12 @@ does not call AWS or GitHub APIs.
 from __future__ import annotations
 
 import argparse
+import compileall
 import hashlib
 import os
 from pathlib import Path
+import py_compile
+import re
 import shutil
 import subprocess
 import sys
@@ -20,6 +23,13 @@ import zipfile
 
 DEFAULT_OUTPUT = Path("dist/lambda/backend.zip")
 SOURCE_DIRECTORIES = ("backend", "rag")
+TOKENIZER_CACHE_PATH = Path("backend/app/tiktoken_cache")
+RUNTIME_VARIABLES_PATH = Path("infra/terraform/modules/lambda_backend/variables.tf")
+# Only evaluation/ imports these. Leaving out their trees makes room for the
+# bytecode. A test checks that backend/ and rag/ never import them.
+PRUNED_DEPENDENCIES = ("ipywidgets", "numpy")
+# CI and Terraform upload the zip directly to Lambda, which caps it at 50 MB.
+MAX_PACKAGE_BYTES = 50_000_000
 EXCLUDED_DIR_NAMES = {
     "__pycache__",
     ".git",
@@ -51,7 +61,11 @@ def build_package(
         output_path: Destination zip path.
         include_dependencies: Whether to vendor dependencies via ``uv export``
             and ``pip install --target``.
+
+    Raises:
+        SystemExit: If the package cannot be built for the Lambda runtime.
     """
+    _assert_runtime_python(project_root)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if output_path.exists():
         output_path.unlink()
@@ -68,6 +82,7 @@ def build_package(
                     "export",
                     "--frozen",
                     "--no-dev",
+                    *(f"--prune={name}" for name in PRUNED_DEPENDENCIES),
                     "--format",
                     "requirements-txt",
                     "--output-file",
@@ -83,7 +98,16 @@ def build_package(
         for directory in SOURCE_DIRECTORIES:
             _copy_source_tree(project_root / directory, package_root / directory)
 
+        _bundle_tokenizer(project_root, package_root / TOKENIZER_CACHE_PATH)
+        _compile_bytecode(package_root)
         _write_zip(package_root, output_path)
+
+    package_bytes = output_path.stat().st_size
+    if package_bytes > MAX_PACKAGE_BYTES:
+        raise SystemExit(
+            f"Lambda package is {package_bytes} bytes, over the direct upload "
+            f"limit of {MAX_PACKAGE_BYTES}"
+        )
 
     findings = scan_package(output_path)
     if findings:
@@ -143,6 +167,15 @@ def assert_sha256(path: Path, expected_sha256: str) -> None:
         raise SystemExit(
             f"SHA-256 mismatch for {path}: expected {expected_sha256}, got {actual_sha256}"
         )
+
+
+def lambda_runtime_python(project_root: Path) -> str:
+    """Return the Python version of the Terraform Lambda runtime, or ``""``."""
+    variables = (project_root / RUNTIME_VARIABLES_PATH).read_text(encoding="utf-8")
+    match = re.search(
+        r'variable "runtime" \{[^}]*default\s*=\s*"python([\d.]+)"', variables
+    )
+    return match.group(1) if match else ""
 
 
 def dependency_install_command(
@@ -239,6 +272,45 @@ def _copy_source_tree(source: Path, destination: Path) -> None:
         return ignored
 
     shutil.copytree(source, destination, ignore=ignore)
+
+
+def _assert_runtime_python(project_root: Path) -> None:
+    """Raise ``SystemExit`` unless this Python matches the Lambda runtime.
+
+    Another version would ignore the bytecode, and could not load the compiled
+    dependencies either.
+    """
+    runtime = lambda_runtime_python(project_root)
+    current = f"{sys.version_info.major}.{sys.version_info.minor}"
+    if runtime != current:
+        raise SystemExit(
+            f"Build the Lambda package with Python {runtime or 'unknown'} (the "
+            f"runtime in {RUNTIME_VARIABLES_PATH}), not {current}"
+        )
+
+
+def _bundle_tokenizer(project_root: Path, target: Path) -> None:
+    script = project_root / "scripts" / "bundle_tokenizer.py"
+    _run([sys.executable, str(script), str(target)], cwd=project_root)
+
+
+def _compile_bytecode(package_root: Path) -> None:
+    """Compile the package, since Lambda cannot write bytecode to /var/task.
+
+    The zip does not keep exact source times, so the bytecode is marked as
+    always valid (``unchecked-hash``) instead of being checked against them.
+    """
+    compiled = compileall.compile_dir(
+        package_root,
+        maxlevels=50,
+        quiet=1,
+        workers=0,
+        stripdir=str(package_root),
+        prependdir="/var/task",
+        invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,
+    )
+    if not compiled:
+        raise SystemExit("Cannot compile the Lambda package to bytecode")
 
 
 def _write_zip(source_root: Path, output_path: Path) -> None:
