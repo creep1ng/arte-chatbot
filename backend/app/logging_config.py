@@ -49,6 +49,15 @@ def setup_logging() -> logging.Logger:
     root_logger = logging.getLogger()
     log_level = get_log_level()
 
+    # Applies even when a handler already exists: httpx logs full request URLs at
+    # INFO, and those carry OpenAI file ids.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    logging.getLogger("openai").setLevel(logging.WARNING)
+    logging.getLogger("botocore").setLevel(logging.WARNING)
+    logging.getLogger("boto3").setLevel(logging.WARNING)
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
+
     # Idempotent: avoid duplicate handlers on repeated calls
     if root_logger.handlers:
         root_logger.setLevel(log_level)
@@ -61,13 +70,5 @@ def setup_logging() -> logging.Logger:
     handler.setFormatter(logging.Formatter(fmt=LOG_FORMAT, datefmt=DATE_FORMAT))
 
     root_logger.addHandler(handler)
-
-    # Suppress noisy third-party loggers in production
-    logging.getLogger("httpx").setLevel(logging.WARNING)
-    logging.getLogger("httpcore").setLevel(logging.WARNING)
-    logging.getLogger("openai").setLevel(logging.WARNING)
-    logging.getLogger("botocore").setLevel(logging.WARNING)
-    logging.getLogger("boto3").setLevel(logging.WARNING)
-    logging.getLogger("urllib3").setLevel(logging.WARNING)
 
     return root_logger

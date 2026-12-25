@@ -152,12 +152,7 @@ class S3Client:
             raise S3DownloadError("S3 bucket name not configured")
 
         try:
-            logger.debug(
-                "S3 download initiated: bucket=%s, key=%s",
-                self.bucket_name,
-                s3_key,
-            )
-            logger.info("Downloading S3 object: %s/%s", self.bucket_name, s3_key)
+            logger.info("S3 download started")
             request_client = self._client_for_timeout(timeout_seconds)
             response = request_client.get_object(Bucket=self.bucket_name, Key=s3_key)
             content_length = response.get("ContentLength")
@@ -172,16 +167,11 @@ class S3Client:
                 )
             if s3_key.lower().endswith(".pdf") and not pdf_bytes.startswith(b"%PDF"):
                 raise S3DownloadError(f"S3 object is not a valid PDF: {s3_key}")
-            logger.debug(
-                "S3 download complete: key=%s, size_bytes=%d",
-                s3_key,
-                len(pdf_bytes),
-            )
-            logger.info("Downloaded %d bytes from %s", len(pdf_bytes), s3_key)
+            logger.info("S3 download completed: size_bytes=%d", len(pdf_bytes))
             return pdf_bytes
         except ClientError as e:
             error_code = e.response.get("Error", {}).get("Code", "Unknown")
-            logger.error("S3 client error (%s): %s", error_code, e)
+            logger.error("S3 download failed: error_code=%s", error_code)
             if error_code == "NoSuchKey":
                 raise S3DownloadError(f"File not found in S3: {s3_key}") from e
             raise S3DownloadError(f"S3 download failed: {e}") from e
@@ -189,7 +179,7 @@ class S3Client:
             logger.error("AWS credentials not available")
             raise S3DownloadError("AWS credentials not configured") from None
         except Exception as e:
-            logger.exception("Unexpected error downloading from S3: %s", e)
+            logger.error("S3 download failed: error_type=%s", type(e).__name__)
             raise S3DownloadError(f"Unexpected S3 error: {e}") from e
 
     def file_exists(self, s3_key: str) -> bool:
