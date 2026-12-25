@@ -617,6 +617,10 @@
       const MODEL = window.ARTE_CONFIG?.LLM_MODEL || "unknown";
       const GIT_COMMIT_HASH = window.ARTE_CONFIG?.GIT_COMMIT_HASH || "unknown";
 
+      // The backend cuts every request at 25 s; the margin covers cold starts and
+      // slow networks.
+      const CHAT_TIMEOUT_MS = 35000;
+
       // Show model in header
       if (MODEL && MODEL !== "unknown") {
         modelNameEl.textContent = MODEL;
@@ -859,6 +863,11 @@
         }, 60000);
       }
 
+      // Puts a message that got no answer back in the input, ready to resend
+      function restoreDraft(text) {
+        if (!inputField.value) inputField.value = text;
+      }
+
       // --- Send message ---
       async function sendMessage() {
         const text = inputField.value.trim();
@@ -891,6 +900,11 @@
         }
 
         const startTime = performance.now();
+        const controller = new AbortController();
+        const chatTimeout = setTimeout(
+          () => controller.abort(),
+          CHAT_TIMEOUT_MS
+        );
 
         try {
           cancelActivePoll();
@@ -901,6 +915,7 @@
               "X-API-Key": apiKey,
             },
             body: JSON.stringify(body),
+            signal: controller.signal,
           });
 
           const elapsed = performance.now() - startTime;
@@ -915,6 +930,7 @@
             }
             hideTyping();
             addMessage(`Error: ${errorDetail}`, "error");
+            restoreDraft(text);
             setProcessing(false);
             return;
           }
@@ -973,10 +989,14 @@
         } catch (error) {
           hideTyping();
           addMessage(
-            `Error de conexion: ${error.message || "No se pudo conectar al servidor."}`,
+            controller.signal.aborted
+              ? "Error: la respuesta tardó demasiado. Tu mensaje sigue en el campo de texto para que puedas reenviarlo."
+              : `Error de conexion: ${error.message || "No se pudo conectar al servidor."}`,
             "error"
           );
+          restoreDraft(text);
         } finally {
+          clearTimeout(chatTimeout);
           setProcessing(false);
         }
       }
