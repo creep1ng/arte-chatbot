@@ -232,6 +232,18 @@ class Settings(BaseSettings):
         description="Maximum allowed PDF size before File Inputs processing",
     )
 
+    # Catalog search (buscar_producto)
+    search_max_products: int = Field(
+        default=10,
+        ge=0,
+        description="Maximum products listed per catalog search; 0 disables the limit",
+    )
+    search_max_variants_per_product: int = Field(
+        default=10,
+        ge=0,
+        description="Maximum variants listed per product; 0 disables the limit",
+    )
+
     # Escalation thresholds
     escalation_confidence_threshold: float = Field(
         default=0.4,

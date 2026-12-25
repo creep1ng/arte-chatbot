@@ -33,7 +33,7 @@ TYPE_FIELD_BY_CATEGORY = {
 }
 
 
-def _normalize_numeric(value: Any) -> Optional[float]:
+def normalize_numeric(value: Any) -> Optional[float]:
     """Return a finite float for a supported catalog numeric value."""
     if value is None or isinstance(value, bool):
         return None
@@ -128,25 +128,9 @@ class Catalog:
         ):
             filtered = []
             for product in results:
-                category = product.categoria.lower()
-                capacity_field = CAPACITY_FIELD_BY_CATEGORY.get(category)
-                type_field = TYPE_FIELD_BY_CATEGORY.get(category)
-                matching_variants = [
-                    v
-                    for v in product.variantes
-                    if (
-                        not modelo_contiene
-                        or modelo_contiene.lower() in v.modelo.lower()
-                    )
-                    and self._matches_capacity(
-                        v,
-                        capacity_field,
-                        capacidad_min,
-                        capacidad_max,
-                    )
-                    and self._matches_type(product, v, type_field, tipo)
-                ]
-                if matching_variants:
+                if self.matching_variants(
+                    product, capacidad_min, capacidad_max, tipo, modelo_contiene
+                ):
                     filtered.append(product)
             results = filtered
 
@@ -158,6 +142,39 @@ class Catalog:
         )
 
         return results
+
+    @staticmethod
+    def matching_variants(
+        product: CatalogProduct,
+        capacidad_min: Optional[float] = None,
+        capacidad_max: Optional[float] = None,
+        tipo: Optional[str] = None,
+        modelo_contiene: Optional[str] = None,
+    ) -> List[ProductVariant]:
+        """Return the variants of a product that satisfy every variant filter.
+
+        Args:
+            product: Product whose variants are checked.
+            capacidad_min: Minimum capacity filter
+            capacidad_max: Maximum capacity filter
+            tipo: Product type filter
+            modelo_contiene: Text the model name must contain
+
+        Returns:
+            Matching variants in catalog order; all of them without filters.
+        """
+        category = product.categoria.lower()
+        capacity_field = CAPACITY_FIELD_BY_CATEGORY.get(category)
+        type_field = TYPE_FIELD_BY_CATEGORY.get(category)
+        return [
+            v
+            for v in product.variantes
+            if (not modelo_contiene or modelo_contiene.lower() in v.modelo.lower())
+            and Catalog._matches_capacity(
+                v, capacity_field, capacidad_min, capacidad_max
+            )
+            and Catalog._matches_type(product, v, type_field, tipo)
+        ]
 
     @staticmethod
     def _matches_capacity(
@@ -172,7 +189,7 @@ class Catalog:
         if capacity_field is None:
             return False
 
-        capacity = _normalize_numeric(variant.parametros_clave.get(capacity_field))
+        capacity = normalize_numeric(variant.parametros_clave.get(capacity_field))
         if capacity is None:
             return False
         if capacidad_min is not None and capacity < capacidad_min:
