@@ -19,6 +19,7 @@ from backend.app.state_repository import (
     ProcessingLeaseReleaseResult,
     ProcessingLeaseResult,
     RateLimitDecision,
+    SessionMetadata,
     SessionState,
     StaleProcessingOwnershipError,
     TokenTotals,
@@ -56,21 +57,34 @@ class DynamoDBStateRepository:
         self._buffer_ttl_seconds = buffer_ttl_seconds
         self._rate_ttl_seconds = rate_ttl_seconds
 
+    @property
+    def _client(self) -> Any:
+        """Low-level client for the operations of one turn, which run in threads.
+
+        Only the client is documented as thread-safe, not the Table resource. It
+        serializes Python values itself, so they must be passed unserialized.
+        """
+        return self._table.meta.client
+
     def get_session(self, session_id: str, max_turns: int = 20) -> SessionState:
         """Return persisted session state or an empty state for cold starts."""
         if max_turns < 1:
             raise ValueError("max_turns must be greater than zero")
 
-        meta = self._get_item(self._session_pk(session_id), "META")
+        metadata = self.get_session_metadata(session_id)
         tokens = self.get_token_totals(session_id)
-        turns = self._get_turns(session_id, max_turns)
         return SessionState(
             session_id=session_id,
-            owner=meta.get("owner") if meta else None,
-            profile=meta.get("profile") if meta else None,
-            turns=turns,
+            owner=metadata.owner,
+            profile=metadata.profile,
+            turns=self.get_turns(session_id, max_turns),
             token_totals=tokens,
         )
+
+    def get_session_metadata(self, session_id: str) -> SessionMetadata:
+        """Return the owner and profile with a single read."""
+        item = self._get_item(self._session_pk(session_id), "META")
+        return SessionMetadata(owner=item.get("owner"), profile=item.get("profile"))
 
     def append_turn(
         self,
@@ -92,7 +106,7 @@ class DynamoDBStateRepository:
             "expires_at": self._ttl(self._session_ttl_seconds),
         }
         if generation_id is None:
-            self._table.put_item(Item=item)
+            self._client.put_item(TableName=self._table_name, Item=item)
             return
         self._require_fence(generation_id, lease_token)
         item["processing_generation"] = generation_id
@@ -138,12 +152,12 @@ class DynamoDBStateRepository:
 
     def get_owner(self, session_id: str) -> Optional[str]:
         """Return the persisted owner if present."""
-        item = self._get_item(self._session_pk(session_id), "META")
-        return item.get("owner") if item else None
+        return self.get_session_metadata(session_id).owner
 
     def set_user_profile(self, session_id: str, profile: str) -> None:
         """Persist the user profile on the session metadata item."""
-        self._table.update_item(
+        self._client.update_item(
+            TableName=self._table_name,
             Key={"PK": self._session_pk(session_id), "SK": "META"},
             UpdateExpression="SET profile = :profile, expires_at = :ttl",
             ExpressionAttributeValues={
@@ -200,7 +214,8 @@ class DynamoDBStateRepository:
                 if self._is_duplicate_side_effect(exc):
                     return
             return
-        self._table.update_item(
+        self._client.update_item(
+            TableName=self._table_name,
             Key={"PK": self._session_pk(session_id), "SK": "TOKENS"},
             UpdateExpression=(
                 "SET expires_at = :ttl "
@@ -650,12 +665,14 @@ class DynamoDBStateRepository:
             return True
         raise exc
 
-    def _get_turns(self, session_id: str, max_turns: int) -> list[ChatTurn]:
+    def get_turns(self, session_id: str, max_turns: int) -> list[ChatTurn]:
+        """Return at most the latest turns in chronological order."""
         items: list[dict[str, Any]] = []
         exclusive_start_key: Optional[dict[str, Any]] = None
 
         while len(items) < max_turns:
             query_options: dict[str, Any] = {
+                "TableName": self._table_name,
                 "KeyConditionExpression": "PK = :pk AND begins_with(SK, :prefix)",
                 "ExpressionAttributeValues": {
                     ":pk": self._session_pk(session_id),
@@ -667,7 +684,7 @@ class DynamoDBStateRepository:
             if exclusive_start_key is not None:
                 query_options["ExclusiveStartKey"] = exclusive_start_key
 
-            response = self._table.query(**query_options)
+            response = self._client.query(**query_options)
             items.extend(response.get("Items", []))
             exclusive_start_key = response.get("LastEvaluatedKey")
             if not exclusive_start_key:
@@ -676,7 +693,9 @@ class DynamoDBStateRepository:
         return [self._turn_from_item(item) for item in reversed(items)]
 
     def _get_item(self, pk: str, sk: str) -> dict[str, Any]:
-        response = self._table.get_item(Key={"PK": pk, "SK": sk})
+        response = self._client.get_item(
+            TableName=self._table_name, Key={"PK": pk, "SK": sk}
+        )
         return response.get("Item", {})
 
     def _session_pk(self, session_id: str) -> str:

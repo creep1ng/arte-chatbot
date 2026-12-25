@@ -9,6 +9,7 @@ Dependencies:
 """
 
 from datetime import datetime
+from typing import Optional
 from zoneinfo import ZoneInfo
 
 from backend.app.config import settings
@@ -61,6 +62,7 @@ def maybe_prepend_greeting(
     response_text: str,
     intent_type: str,
     escalate: bool,
+    first_contact: Optional[bool] = None,
 ) -> str:
     """Prepend a greeting to the response if conditions are met.
 
@@ -75,6 +77,8 @@ def maybe_prepend_greeting(
         response_text: The LLM response text.
         intent_type: The classified intent type.
         escalate: Whether this is an escalation response.
+        first_contact: Whether the session had no prior turns. Read from the
+            session when omitted.
 
     Returns:
         The response text, possibly with greeting prepended.
@@ -85,7 +89,9 @@ def maybe_prepend_greeting(
         return response_text
     if escalate and intent_type != "escalate_quote":
         return response_text
-    if not is_first_contact(session_id):
+    if first_contact is None:
+        first_contact = is_first_contact(session_id)
+    if not first_contact:
         return response_text
 
     greeting_base = _get_time_greeting(settings.greeting_timezone)

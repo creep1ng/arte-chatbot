@@ -3,9 +3,12 @@
 Almacena el historial de conversaciones por session_id.
 """
 
+import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import datetime
 import threading
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel
 
@@ -44,6 +47,45 @@ class TokenTotals(BaseModel):
     total_tokens: int = 0
 
 
+@dataclass(frozen=True)
+class SessionSnapshot:
+    """Estado de una sesión leído una sola vez al comenzar el request.
+
+    Attributes:
+        owner: Principal dueño de la sesión, si existe.
+        profile: Perfil de usuario almacenado, si existe.
+        history: Turnos previos en orden cronológico.
+    """
+
+    owner: Optional[str] = None
+    profile: Optional[str] = None
+    history: List[ChatTurn] = field(default_factory=list)
+
+
+async def run_parallel(*calls: Callable[[], Any]) -> List[Any]:
+    """Ejecuta llamadas bloqueantes a la vez y espera a que todas terminen.
+
+    Espera incluso si alguna falla: Lambda se congela tras responder y no debe
+    quedar una escritura en curso.
+
+    Args:
+        calls: Funciones sin argumentos, seguras para ejecutarse en hilos.
+
+    Returns:
+        Resultados en el orden de las llamadas.
+
+    Raises:
+        BaseException: La primera excepción según el orden de las llamadas.
+    """
+    results = await asyncio.gather(
+        *(asyncio.to_thread(call) for call in calls), return_exceptions=True
+    )
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+    return results
+
+
 class SessionManager:
     """Gestiona las sesiones de conversación."""
 
@@ -78,19 +120,42 @@ class SessionManager:
         with self._lock:
             self.session_owners[session_id] = owner
 
+    def get_session_owner(self, session_id: str) -> Optional[str]:
+        """Return the principal bound to the session, if any."""
+        if self.state_repository is not None:
+            return self.state_repository.get_owner(session_id)
+        with self._lock:
+            return self.session_owners.get(session_id)
+
+    async def load_snapshot(self, session_id: str) -> SessionSnapshot:
+        """Lee dueño, perfil e historial en un único viaje al repositorio.
+
+        Args:
+            session_id: Identificador único de la sesión.
+
+        Returns:
+            Copia del estado, que no refleja escrituras posteriores.
+        """
+        repository = self.state_repository
+        if repository is None:
+            return SessionSnapshot(
+                owner=self.get_session_owner(session_id),
+                profile=self.get_user_profile(session_id),
+                history=list(self.get_history(session_id)),
+            )
+        metadata, history = await run_parallel(
+            lambda: repository.get_session_metadata(session_id),
+            lambda: self.get_history(session_id),
+        )
+        return SessionSnapshot(metadata.owner, metadata.profile, history)
+
     def is_session_owner(self, session_id: str, owner: str) -> bool:
         """Return whether the session is owned by the given principal."""
-        if self.state_repository is not None:
-            return self.state_repository.get_owner(session_id) == owner
-        with self._lock:
-            return self.session_owners.get(session_id) == owner
+        return self.get_session_owner(session_id) == owner
 
     def has_session_owner(self, session_id: str) -> bool:
         """Return whether the backend has emitted/bound the session."""
-        if self.state_repository is not None:
-            return self.state_repository.get_owner(session_id) is not None
-        with self._lock:
-            return session_id in self.session_owners
+        return self.get_session_owner(session_id) is not None
 
     def add_turn(
         self,
@@ -161,9 +226,7 @@ class SessionManager:
             Lista de turnos de la sesión, ordenados cronológicamente
         """
         if self.state_repository is not None:
-            state = self.state_repository.get_session(
-                session_id, max_turns=self.max_turns
-            )
+            turns = self.state_repository.get_turns(session_id, self.max_turns)
             return [
                 ChatTurn(
                     question=turn.question,
@@ -171,7 +234,7 @@ class SessionManager:
                     timestamp=turn.timestamp,
                     source_documents=turn.source_documents,
                 )
-                for turn in state.turns
+                for turn in turns
             ]
         return self.sessions.get(session_id, [])
 
@@ -210,10 +273,18 @@ class SessionManager:
         tools: list[dict[str, object]],
         current_message: str,
         token_counter: Optional[TokenCounter] = None,
+        history: Optional[List[ChatTurn]] = None,
     ) -> SelectedContext:
-        """Return the newest complete history turns that fit the token budget."""
+        """Return the newest complete history turns that fit the token budget.
+
+        ``history`` is the already loaded history; it is read when omitted.
+        """
         return select_history(
-            turns=self.get_context_candidates(session_id),
+            turns=(
+                self.get_context_candidates(session_id)
+                if history is None
+                else history[-self.max_turns :]
+            ),
             model=model,
             config=config,
             system_prompt=system_prompt,
@@ -272,7 +343,7 @@ class SessionManager:
             El perfil de usuario si existe, None en caso contrario
         """
         if self.state_repository is not None:
-            return self.state_repository.get_session(session_id).profile
+            return self.state_repository.get_session_metadata(session_id).profile
         return self.profiles.get(session_id)
 
     def add_token_usage(

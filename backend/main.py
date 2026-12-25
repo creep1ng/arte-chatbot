@@ -12,7 +12,9 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
+from functools import partial
 from typing import Annotated, Any, Optional
 
 logging.basicConfig(
@@ -86,9 +88,10 @@ from backend.app.schemas import LLMResponse, SourceDocument
 from backend.app.security import (
     bind_or_validate_session,
     check_rate_limit,
+    open_session,
     validate_session_id,
 )
-from backend.app.session import session_manager
+from backend.app.session import SessionSnapshot, run_parallel, session_manager
 from backend.app.state_repository import (
     ChatbotStateRepository,
     ProcessingCompletionResult,
@@ -392,12 +395,13 @@ def _fire_conversation_log(
     output_tokens: int,
     total_tokens: int,
     response_time_ms: float,
+    stored_turns: int,
     user_profile: Optional[str] = None,
 ) -> None:
     """Fire-and-forget conversation log. Never blocks or raises."""
     if conversation_logger is None:
         return
-    turn_number = len(session_manager.get_history(session_id))
+    turn_number = min(stored_turns, session_manager.max_turns)
     entry = ConversationLogEntry(
         session_id=session_id,
         turn_number=turn_number,
@@ -961,8 +965,13 @@ async def _process_chat_message(
     deadline: Optional[RequestDeadline] = None,
     processing_generation: Optional[str] = None,
     processing_token: Optional[str] = None,
+    session: Optional[SessionSnapshot] = None,
 ) -> ChatResponse:
-    """Core chat processing logic shared between endpoint and buffer callback."""
+    """Core chat processing logic shared between endpoint and buffer callback.
+
+    ``session`` is the state already read for this request; it is loaded when
+    omitted.
+    """
     request_id = request_id or str(uuid.uuid4())
     deadline = deadline or _request_deadline()
     request_start = time.time()
@@ -976,12 +985,26 @@ async def _process_chat_message(
     )
 
     # Infer from the first turn and recalibrate once on the second user message.
-    existing_profile = session_manager.get_user_profile(session_id)
-    history = session_manager.get_history(session_id)
+    if session is None:
+        session = await session_manager.load_snapshot(session_id)
+    existing_profile = session.profile
+    history = session.history
+    greet = partial(maybe_prepend_greeting, first_contact=not history)
+
+    # Fenced writes share one lease item, so they must stay sequential.
+    is_parallel = (
+        session_manager.state_repository is not None and processing_generation is None
+    )
+    pending_profile: Optional[str] = None
     if should_recalibrate_user_profile(existing_profile, len(history)):
         history_dicts = [{"role": "user", "content": turn.question} for turn in history]
         inferred_profile = infer_user_profile(history_dicts, current_message=message)
-        session_manager.set_user_profile(session_id, inferred_profile)
+        if is_parallel:
+            # Saved with the turn. Losing it with a failed turn is harmless: the
+            # next request has the same history and infers the profile again.
+            pending_profile = inferred_profile
+        else:
+            session_manager.set_user_profile(session_id, inferred_profile)
         logger.info(
             "User profile inferred: session_id=%s, profile=%s, turn_count=%d",
             session_id,
@@ -990,6 +1013,38 @@ async def _process_chat_message(
         )
     else:
         inferred_profile = existing_profile
+
+    async def save_turn(
+        answer: Optional[str],
+        source_documents: list[str],
+        usage: Optional[tuple[int, int, int]],
+    ) -> None:
+        """Persist everything this turn changes before the response is sent."""
+        writes: list[Callable[[], None]] = []
+        if answer is not None:
+            writes.append(
+                partial(
+                    session_manager.add_turn,
+                    session_id=session_id,
+                    question=message,
+                    answer=answer,
+                    source_documents=source_documents,
+                    **fence,
+                )
+            )
+        if usage is not None:
+            writes.append(
+                partial(session_manager.add_token_usage, session_id, *usage, **fence)
+            )
+        if pending_profile is not None:
+            writes.append(
+                partial(session_manager.set_user_profile, session_id, pending_profile)
+            )
+        if is_parallel:
+            await run_parallel(*writes)
+            return
+        for write in writes:
+            write()
 
     # Build system prompt with profile instructions
     profile_instructions = PROFILE_INSTRUCTIONS.get(
@@ -1016,7 +1071,7 @@ async def _process_chat_message(
         intent_type = _intent_type_for_escalation_keyword(
             escalation_result.matched_keyword
         )
-        response_text = maybe_prepend_greeting(
+        response_text = greet(
             session_id=session_id,
             response_text=DEFAULT_ESCALATION_MESSAGE,
             intent_type=intent_type,
@@ -1028,13 +1083,7 @@ async def _process_chat_message(
             session_id,
             escalation_result.reason,
         )
-        session_manager.add_turn(
-            session_id=session_id,
-            question=message,
-            answer=response_text,
-            source_documents=[],
-            **fence,
-        )
+        await save_turn(response_text, [], None)
         response_time_ms = (time.time() - request_start) * 1000
         _fire_conversation_log(
             session_id=session_id,
@@ -1047,6 +1096,7 @@ async def _process_chat_message(
             output_tokens=0,
             total_tokens=0,
             response_time_ms=response_time_ms,
+            stored_turns=len(history) + 1,
             user_profile=inferred_profile,
         )
         return ChatResponse(
@@ -1064,7 +1114,6 @@ async def _process_chat_message(
         )
 
     # Expandir query con contexto anafórico
-    history = session_manager.get_history(session_id)
     expanded_query = expand_query_with_context(message, history)
 
     logger.debug(
@@ -1083,6 +1132,7 @@ async def _process_chat_message(
         system_prompt=system_prompt_with_profile,
         tools=get_tool_definitions(),
         current_message=expanded_query,
+        history=history,
     )
     context_string = context_selection.context
     decision = context_selection.decision
@@ -1158,25 +1208,16 @@ async def _process_chat_message(
                 intent_for_behavior = intent_type or "FAQ"
 
                 if intent_for_behavior in ESCALATE_INTENTS:
-                    response_text = maybe_prepend_greeting(
+                    response_text = greet(
                         session_id=session_id,
                         response_text=DEFAULT_ESCALATION_MESSAGE,
                         intent_type=intent_for_behavior,
                         escalate=True,
                     )
-                    session_manager.add_turn(
-                        session_id=session_id,
-                        question=message,
-                        answer=response_text,
-                        source_documents=[],
-                        **fence,
-                    )
-                    session_manager.add_token_usage(
-                        session_id,
-                        acc_input_tokens,
-                        acc_output_tokens,
-                        acc_total_tokens,
-                        **fence,
+                    await save_turn(
+                        response_text,
+                        [],
+                        (acc_input_tokens, acc_output_tokens, acc_total_tokens),
                     )
                     response_time_ms = (time.time() - request_start) * 1000
                     _fire_conversation_log(
@@ -1190,6 +1231,7 @@ async def _process_chat_message(
                         output_tokens=acc_output_tokens,
                         total_tokens=acc_total_tokens,
                         response_time_ms=response_time_ms,
+                        stored_turns=len(history) + 1,
                         user_profile=inferred_profile,
                     )
                     return ChatResponse(
@@ -1207,19 +1249,10 @@ async def _process_chat_message(
                     )
 
                 if intent_for_behavior == "fuera_de_dominio":
-                    session_manager.add_turn(
-                        session_id=session_id,
-                        question=message,
-                        answer=OUT_OF_DOMAIN_MESSAGE,
-                        source_documents=[],
-                        **fence,
-                    )
-                    session_manager.add_token_usage(
-                        session_id,
-                        acc_input_tokens,
-                        acc_output_tokens,
-                        acc_total_tokens,
-                        **fence,
+                    await save_turn(
+                        OUT_OF_DOMAIN_MESSAGE,
+                        [],
+                        (acc_input_tokens, acc_output_tokens, acc_total_tokens),
                     )
                     response_time_ms = (time.time() - request_start) * 1000
                     _fire_conversation_log(
@@ -1233,6 +1266,7 @@ async def _process_chat_message(
                         output_tokens=acc_output_tokens,
                         total_tokens=acc_total_tokens,
                         response_time_ms=response_time_ms,
+                        stored_turns=len(history) + 1,
                         user_profile=inferred_profile,
                     )
                     return ChatResponse(
@@ -1261,7 +1295,7 @@ async def _process_chat_message(
 
                 escalate = intent_for_behavior in ESCALATE_INTENTS
                 if split_messages:
-                    split_messages[0] = maybe_prepend_greeting(
+                    split_messages[0] = greet(
                         session_id=session_id,
                         response_text=split_messages[0],
                         intent_type=intent_for_behavior,
@@ -1269,26 +1303,17 @@ async def _process_chat_message(
                     )
                     response_text = "\n\n".join(split_messages)
                 else:
-                    response_text = maybe_prepend_greeting(
+                    response_text = greet(
                         session_id=session_id,
                         response_text=response_text,
                         intent_type=intent_for_behavior,
                         escalate=escalate,
                     )
 
-                session_manager.add_turn(
-                    session_id=session_id,
-                    question=message,
-                    answer=response_text,
-                    source_documents=[],
-                    **fence,
-                )
-                session_manager.add_token_usage(
-                    session_id,
-                    acc_input_tokens,
-                    acc_output_tokens,
-                    acc_total_tokens,
-                    **fence,
+                await save_turn(
+                    response_text,
+                    [],
+                    (acc_input_tokens, acc_output_tokens, acc_total_tokens),
                 )
                 response_time_ms = (time.time() - request_start) * 1000
                 _fire_conversation_log(
@@ -1302,6 +1327,7 @@ async def _process_chat_message(
                     output_tokens=acc_output_tokens,
                     total_tokens=acc_total_tokens,
                     response_time_ms=response_time_ms,
+                    stored_turns=len(history) + 1,
                     user_profile=inferred_profile,
                 )
                 return ChatResponse(
@@ -1512,7 +1538,7 @@ async def _process_chat_message(
                         llm_regenerate_fn=None,
                     )
                 if split_messages:
-                    split_messages[0] = maybe_prepend_greeting(
+                    split_messages[0] = greet(
                         session_id=session_id,
                         response_text=split_messages[0],
                         intent_type=intent_for_behavior,
@@ -1520,26 +1546,17 @@ async def _process_chat_message(
                     )
                     response_text = "\n\n".join(split_messages)
                 else:
-                    response_text = maybe_prepend_greeting(
+                    response_text = greet(
                         session_id=session_id,
                         response_text=response_text,
                         intent_type=intent_for_behavior,
                         escalate=escalate,
                     )
 
-                session_manager.add_turn(
-                    session_id=session_id,
-                    question=message,
-                    answer=response_text,
-                    source_documents=[s.ruta for s in source_docs],
-                    **fence,
-                )
-                session_manager.add_token_usage(
-                    session_id,
-                    acc_input_tokens,
-                    acc_output_tokens,
-                    acc_total_tokens,
-                    **fence,
+                await save_turn(
+                    response_text,
+                    [s.ruta for s in source_docs],
+                    (acc_input_tokens, acc_output_tokens, acc_total_tokens),
                 )
                 response_time_ms = (time.time() - request_start) * 1000
                 _fire_conversation_log(
@@ -1553,6 +1570,7 @@ async def _process_chat_message(
                     output_tokens=acc_output_tokens,
                     total_tokens=acc_total_tokens,
                     response_time_ms=response_time_ms,
+                    stored_turns=len(history) + 1,
                     user_profile=inferred_profile,
                 )
                 return ChatResponse(
@@ -1575,19 +1593,10 @@ async def _process_chat_message(
                 error_content = "\n".join(
                     f"- {r['function_name']}: {r['content']}" for r in tool_results
                 )
-                session_manager.add_turn(
-                    session_id=session_id,
-                    question=message,
-                    answer=error_content,
-                    source_documents=[],
-                    **fence,
-                )
-                session_manager.add_token_usage(
-                    session_id,
-                    acc_input_tokens,
-                    acc_output_tokens,
-                    acc_total_tokens,
-                    **fence,
+                await save_turn(
+                    error_content,
+                    [],
+                    (acc_input_tokens, acc_output_tokens, acc_total_tokens),
                 )
                 response_time_ms = (time.time() - request_start) * 1000
                 _fire_conversation_log(
@@ -1601,6 +1610,7 @@ async def _process_chat_message(
                     output_tokens=acc_output_tokens,
                     total_tokens=acc_total_tokens,
                     response_time_ms=response_time_ms,
+                    stored_turns=len(history) + 1,
                     user_profile=inferred_profile,
                 )
                 return ChatResponse(
@@ -1636,25 +1646,16 @@ async def _process_chat_message(
         intent_for_behavior = intent_type or "FAQ"
 
         if intent_for_behavior in ESCALATE_INTENTS:
-            response_text = maybe_prepend_greeting(
+            response_text = greet(
                 session_id=session_id,
                 response_text=DEFAULT_ESCALATION_MESSAGE,
                 intent_type=intent_for_behavior,
                 escalate=True,
             )
-            session_manager.add_turn(
-                session_id=session_id,
-                question=message,
-                answer=response_text,
-                source_documents=[],
-                **fence,
-            )
-            session_manager.add_token_usage(
-                session_id,
-                acc_input_tokens,
-                acc_output_tokens,
-                acc_total_tokens,
-                **fence,
+            await save_turn(
+                response_text,
+                [],
+                (acc_input_tokens, acc_output_tokens, acc_total_tokens),
             )
             response_time_ms = (time.time() - request_start) * 1000
             _fire_conversation_log(
@@ -1668,6 +1669,7 @@ async def _process_chat_message(
                 output_tokens=acc_output_tokens,
                 total_tokens=acc_total_tokens,
                 response_time_ms=response_time_ms,
+                stored_turns=len(history) + 1,
                 user_profile=inferred_profile,
             )
             return ChatResponse(
@@ -1684,12 +1686,8 @@ async def _process_chat_message(
                 total_tokens=acc_total_tokens,
             )
 
-        session_manager.add_token_usage(
-            session_id,
-            acc_input_tokens,
-            acc_output_tokens,
-            acc_total_tokens,
-            **fence,
+        await save_turn(
+            None, [], (acc_input_tokens, acc_output_tokens, acc_total_tokens)
         )
         response_time_ms = (time.time() - request_start) * 1000
         _fire_conversation_log(
@@ -1706,6 +1704,7 @@ async def _process_chat_message(
             output_tokens=acc_output_tokens,
             total_tokens=acc_total_tokens,
             response_time_ms=response_time_ms,
+            stored_turns=len(history),
             user_profile=inferred_profile,
         )
         return ChatResponse(
@@ -1739,13 +1738,8 @@ async def _process_chat_message(
             error.iteration,
             int(deadline.elapsed_seconds() * 1000),
         )
-        session_manager.add_turn(session_id, message, response_text, [], **fence)
-        session_manager.add_token_usage(
-            session_id,
-            acc_input_tokens,
-            acc_output_tokens,
-            acc_total_tokens,
-            **fence,
+        await save_turn(
+            response_text, [], (acc_input_tokens, acc_output_tokens, acc_total_tokens)
         )
         return ChatResponse(
             response=response_text,
@@ -1859,7 +1853,11 @@ async def chat_endpoint(
     is_new_session = request.session_id is None
     session_id = request.session_id or str(uuid.uuid4())
     validate_session_id(session_id)
-    bind_or_validate_session(session_id, principal, is_new=is_new_session)
+    session: Optional[SessionSnapshot] = None
+    if settings.multi_message_buffer_enabled:
+        bind_or_validate_session(session_id, principal, is_new=is_new_session)
+    else:
+        session = await open_session(session_id, principal, is_new=is_new_session)
     deadline = _request_deadline(http_request.scope)
     request_id = str(uuid.uuid4())
     processing_lease: Optional[ProcessingLease] = None
@@ -1918,6 +1916,7 @@ async def chat_endpoint(
             processing_token=(
                 processing_lease.token if processing_lease is not None else None
             ),
+            session=session,
         )
         if processing_lease is not None:
             completion = complete_processing(
