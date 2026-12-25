@@ -3,8 +3,10 @@
 tiktoken runs unmodified here: only the URL and the size of the encoding are fake.
 """
 
+import asyncio
 import base64
 import hashlib
+import logging
 import os
 import runpy
 import shutil
@@ -24,6 +26,7 @@ from tiktoken.load import load_tiktoken_bpe
 
 from backend.app import token_counter
 from backend.app.auth import verify_api_key
+from backend.app.request_deadline import RequestDeadline
 from backend.main import app
 from backend.tests.conftest import make_llm_response
 
@@ -54,6 +57,10 @@ def tokenizer_url() -> Iterator[str]:
         yield f"http://127.0.0.1:{server.getsockname()[1]}/fake.tiktoken"
         timer.cancel()
         hang_up()
+        # The next test must not join this test's failed load.
+        give_up_at = time.monotonic() + 5
+        while token_counter._loads and time.monotonic() < give_up_at:
+            time.sleep(0.01)
 
 
 @pytest.fixture
@@ -124,6 +131,57 @@ async def test_history_is_kept_offline_with_the_bundled_encoding(
 
     assert time.monotonic() - started < STALL_SECONDS
     assert SECRET in llm.call_args.kwargs["context"]
+
+
+@pytest.mark.asyncio
+async def test_stalled_download_blocks_neither_health_nor_the_answer(
+    encoding_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(token_counter, "MAX_LOAD_SECONDS", 0.5, raising=False)
+    caplog.set_level(logging.WARNING)
+    answer = make_llm_response(text="[INTENT: FAQ] Hola")
+
+    with patch(LLM_CALL, return_value=answer) as llm:
+        async with _client() as client:
+            started = time.monotonic()
+            chat = asyncio.create_task(_chat(client, message=SECRET))
+            await asyncio.sleep(0.1)
+            assert (await client.get("/health")).status_code == 200
+            health_seconds = time.monotonic() - started
+            body = await chat
+            chat_seconds = time.monotonic() - started
+            started = time.monotonic()
+            await _chat(client, message="Sigo?", session_id=body["session_id"])
+            next_seconds = time.monotonic() - started
+
+    assert health_seconds < 0.4
+    assert chat_seconds < 1.5
+    assert next_seconds < 0.4, "later requests must not wait for the same stall"
+    # Fail-closed (#262): no history without a token count, and it is logged.
+    assert llm.call_args.kwargs["context"] == ""
+    dropped = [r.getMessage() for r in caplog.records if "history dropped" in r.message]
+    assert len(dropped) == 2 and "dropped_turns=1" in dropped[1]
+    assert "TimeoutError" in dropped[0] and "cliente" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_stalled_download_ends_within_the_request_deadline(
+    encoding_file: Path,
+) -> None:
+    deadline = RequestDeadline.from_budget(1.2, 0.2, 0.5, 0.01)
+
+    with (
+        patch("backend.main._request_deadline", return_value=deadline),
+        patch(LLM_CALL) as llm,
+    ):
+        async with _client() as client:
+            body = await _chat(client, message="Hola")
+
+    assert time.monotonic() < deadline.hard_at
+    assert body["intent_type"] == "request_timeout"
+    llm.assert_not_called()
 
 
 @pytest.mark.parametrize("operator_directory", [None, "/operator/cache", ""])
