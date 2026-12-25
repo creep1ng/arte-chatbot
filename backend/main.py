@@ -531,11 +531,6 @@ def _public_value_error_message(error: ValueError) -> str:
             "Necesito la categoría del producto para buscar la ficha técnica "
             "en el catálogo."
         ),
-        "No se encontraron productos en el catálogo con los criterios especificados. "
-        "El archivo solicitado no está disponible.": (
-            "No se encontraron productos en el catálogo con los criterios "
-            "especificados. El archivo solicitado no está disponible."
-        ),
     }
 
     if message in safe_messages:
@@ -858,59 +853,9 @@ async def _process_leer_ficha_tecnica(
             )
             raise ValueError("Failed to search catalog") from e
 
-    # Download PDF from S3
-    try:
-        pdf_bytes = await _download_pdf(deadline, s3_client, ruta_s3)
-    except S3DownloadError:
-        # Fallback: if direct download fails, search catalog using other parameters
-        logger.info(
-            "File Input download retry: reason=direct_download_failed "
-            "has_category=%s has_manufacturer=%s has_model=%s",
-            bool(categoria),
-            bool(fabricante),
-            bool(modelo),
-        )
-
-        if categoria:
-            catalog = await _bounded(
-                deadline, "catalog", get_catalog, pass_timeout=True
-            )
-            modelo_contiene = modelo if modelo else None
-            results = await _bounded(
-                deadline,
-                "catalog",
-                catalog.search,
-                categoria=categoria,
-                fabricante=fabricante,
-                modelo_contiene=modelo_contiene,
-            )
-
-            if len(results) == 1:
-                # Single product found, use its ruta_s3 and retry
-                ruta_s3 = results[0].ruta_s3
-                validate_s3_path(ruta_s3)
-                logger.info(
-                    "File Input download fallback resolved: matches=1 selection=single"
-                )
-                pdf_bytes = await _download_pdf(deadline, s3_client, ruta_s3)
-            elif len(results) > 1:
-                # Multiple products found - pick first one as fallback (deterministic)
-                ruta_s3 = results[0].ruta_s3
-                validate_s3_path(ruta_s3)
-                logger.warning(
-                    "File Input download fallback resolved: matches=%d selection=first",
-                    len(results),
-                )
-                pdf_bytes = await _download_pdf(deadline, s3_client, ruta_s3)
-            else:
-                # No results found in catalog fallback
-                raise ValueError(
-                    "No se encontraron productos en el catálogo con los criterios "
-                    "especificados. El archivo solicitado no está disponible."
-                )
-        else:
-            # No categoria to search with, re-raise original error
-            raise
+    # A failed download must not be retried with a catalog search: the search can
+    # match another product, and its PDF would be presented as the requested one.
+    pdf_bytes = await _download_pdf(deadline, s3_client, ruta_s3)
 
     # Generate filename from ruta_s3
     filename = ruta_s3.split("/")[-1] if "/" in ruta_s3 else ruta_s3

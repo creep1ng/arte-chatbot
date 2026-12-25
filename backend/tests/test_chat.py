@@ -10,7 +10,7 @@ import requests
 from unittest.mock import patch, MagicMock, AsyncMock
 from fastapi.testclient import TestClient
 
-from backend.main import app, llm_client, file_inputs_client
+from backend.main import app, llm_client
 from backend.app.auth import api_key_principal, verify_api_key
 from backend.app.schemas import SourceDocument
 from backend.app.session import session_manager
@@ -59,17 +59,6 @@ class TestHealthEndpoint:
 
 class TestToolErrorMessages:
     """Tests for public tool error message handling."""
-
-    def test_public_value_error_message_returns_safe_catalog_error(self) -> None:
-        """Expected catalog failures keep their user-safe message."""
-        from backend.main import _public_value_error_message
-
-        error = (
-            "No se encontraron productos en el catálogo con los criterios "
-            "especificados. El archivo solicitado no está disponible."
-        )
-
-        assert _public_value_error_message(ValueError(error)) == error
 
     def test_public_value_error_message_translates_safe_tool_errors(self) -> None:
         """Expected tool validation errors return user-safe Spanish messages."""
@@ -1340,40 +1329,57 @@ class TestProcessToolCall:
         mock_file_inputs.upload_pdf.assert_not_called()
 
     @pytest.mark.asyncio
-    @patch("backend.main.s3_client")
-    async def test_process_tool_call_s3_error(self, mock_s3: MagicMock) -> None:
-        """Test _process_leer_ficha_tecnica handles S3 errors with catalog fallback."""
-        from backend.main import _process_leer_ficha_tecnica
+    @pytest.mark.parametrize("matches", [1, 2])
+    async def test_failed_download_never_reads_another_datasheet(
+        self, matches: int
+    ) -> None:
+        """A failed download is reported instead of reading another product's PDF."""
         from backend.app.s3_client import S3DownloadError
+        from backend.main import _process_leer_ficha_tecnica
 
-        # S3 download fails - will trigger catalog fallback
-        # When catalog fallback finds no results, a ValueError is raised
-        mock_s3.download_pdf.side_effect = S3DownloadError("File not found")
-
+        other_products = [
+            MagicMock(ruta_s3=f"raw/paneles/other-{index}.pdf")
+            for index in range(matches)
+        ]
+        mock_catalog = MagicMock()
+        mock_catalog.contains_ruta_s3.return_value = True
+        mock_catalog.search.return_value = other_products
+        mock_s3 = MagicMock()
+        mock_s3.download_pdf.side_effect = [
+            S3DownloadError("S3 download failed"),
+            b"%PDF-1.4 another product",
+        ]
+        mock_file_inputs = MagicMock()
+        mock_llm_client = MagicMock()
         tool_call = {
             "id": "call_123",
             "function": {
                 "name": "leer_ficha_tecnica",
-                "arguments": '{"ruta_s3": "raw/paneles/bad.pdf", "categoria": "paneles", "fabricante": "X", "modelo": "Y"}',
+                "arguments": (
+                    '{"ruta_s3": "raw/paneles/requested.pdf", '
+                    '"categoria": "paneles", "fabricante": "X", "modelo": "Y"}'
+                ),
             },
         }
 
-        # Should raise ValueError when catalog fallback finds no results
-        with pytest.raises(ValueError) as exc_info:
+        with (
+            patch("backend.main.get_catalog", return_value=mock_catalog),
+            pytest.raises(S3DownloadError),
+        ):
             await _process_leer_ficha_tecnica(
                 tool_call=tool_call,
                 user_message="Test",
                 session_id="test",
-                llm_client=llm_client,
+                llm_client=mock_llm_client,
                 s3_client=mock_s3,
-                file_inputs_client=file_inputs_client,
+                file_inputs_client=mock_file_inputs,
             )
 
-        assert (
-            "catálogo" in str(exc_info.value).lower()
-            or "no se encontraron" in str(exc_info.value).lower()
-            or "catalog" in str(exc_info.value).lower()
-        )
+        assert [call.args[0] for call in mock_s3.download_pdf.call_args_list] == [
+            "raw/paneles/requested.pdf"
+        ]
+        mock_file_inputs.upload_pdf.assert_not_called()
+        mock_llm_client.get_llm_response_with_file.assert_not_called()
 
     def test_process_tool_call_invalid_tool_name(self) -> None:
         """Test that unknown tool names are handled gracefully."""
