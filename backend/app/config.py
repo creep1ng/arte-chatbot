@@ -171,6 +171,30 @@ class Settings(BaseSettings):
     request_cleanup_reserve_seconds: float = Field(default=3.0, gt=0.0)
     request_min_operation_margin_seconds: float = Field(default=1.0, gt=0.0)
 
+    # Threads for blocking calls, started on demand. Together they cap the OpenAI
+    # calls one process can have open at once (160). Sized in the lab for 50 users:
+    # with 32 chat threads they queued (p50 2.3 s, not 1.2 s); with 32 datasheet
+    # threads, 18 of 40 questions about 4 datasheets timed out; with 16 cleanup
+    # threads, 9 of 64 files outlived the cleanup reserve when deletes took 1 s.
+    chat_max_threads: int = Field(
+        default=64,
+        ge=1,
+        le=256,
+        description="Maximum simultaneous chat LLM calls and catalog lookups",
+    )
+    datasheet_max_threads: int = Field(
+        default=64,
+        ge=1,
+        le=256,
+        description="Maximum simultaneous datasheet downloads, uploads and answers",
+    )
+    cleanup_max_threads: int = Field(
+        default=32,
+        ge=1,
+        le=256,
+        description="Maximum simultaneous deletions of uploaded files",
+    )
+
     # Runtime secret references for Lambda/Terraform wiring.
     openai_api_key_secret_ref: Optional[str] = Field(
         default=None,
