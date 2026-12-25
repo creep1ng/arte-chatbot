@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import backend.main as backend_main
+from backend.app.blocking_pools import BlockingPool, get_executor
 from backend.app.file_inputs import FileUploadError
 from backend.app.llm_client import LLMServiceError
 from backend.app.request_deadline import RequestDeadline, RequestDeadlineExceeded
@@ -301,7 +302,9 @@ async def test_busy_users_do_not_hold_up_other_turns_or_deletes(
         assert data.num_sources == 2
 
         slow_calls = [
-            backend_main._upstream_pool.submit(release.wait) for _ in range(40)
+            get_executor(pool).submit(release.wait)
+            for pool in (BlockingPool.CHAT, BlockingPool.DATASHEET)
+            for _ in range(100)
         ]
         upstream.live.add("file-9-p9")
         deadline = RequestDeadline.from_budget(2.0, 0.1, 0.5, 0.01)

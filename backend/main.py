@@ -14,10 +14,8 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from functools import partial
 from typing import Annotated, Any, Optional
 
 logging.basicConfig(
@@ -49,6 +47,7 @@ from openai import APITimeoutError
 from pydantic import BaseModel, Field
 
 from backend.app.auth import api_key_principal, verify_api_key
+from backend.app.blocking_pools import BlockingPool, run_blocking
 from backend.app.catalog import CatalogError, get_catalog
 from backend.app.config import settings
 from backend.app.conversation_logger import (
@@ -332,13 +331,8 @@ def _is_timeout_error(error: BaseException) -> bool:
     return False
 
 
-# These threads only wait on S3 and OpenAI, so they do not follow the CPU count
-# like the asyncio.to_thread pool (6 on Lambda), where parallel datasheets would
-# hold up other users. They start on demand.
-_upstream_pool = ThreadPoolExecutor(max_workers=32, thread_name_prefix="upstream")
-# Deletes never queue behind slow calls: that wait used up the cleanup reserve
-# and left files behind.
-_cleanup_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="file-cleanup")
+# Everything else (tool-calling LLM, catalog lookups) runs in the chat pool.
+_DATASHEET_OPERATIONS = {"s3_download", "file_upload", "file_llm"}
 
 
 async def _bounded(
@@ -351,13 +345,20 @@ async def _bounded(
     **kwargs: Any,
 ) -> Any:
     allocation = deadline.require_work(operation, iteration)
-    if pass_timeout:
-        kwargs["timeout_seconds"] = allocation
+    pool = (
+        BlockingPool.DATASHEET
+        if operation in _DATASHEET_OPERATIONS
+        else BlockingPool.CHAT
+    )
+
+    def call() -> Any:
+        if pass_timeout:  # Time spent waiting for a thread is already gone.
+            kwargs["timeout_seconds"] = deadline.remaining_work_seconds()
+        return function(*args, **kwargs)
+
     try:
         async with asyncio.timeout(allocation):
-            return await asyncio.get_running_loop().run_in_executor(
-                _upstream_pool, partial(function, *args, **kwargs)
-            )
+            return await run_blocking(pool, call)
     except Exception as error:
         if not _is_timeout_error(error):
             raise
@@ -382,9 +383,11 @@ async def _cleanup_file(
         if timeout <= 0:
             raise TimeoutError
         async with asyncio.timeout(timeout):
-            await asyncio.get_running_loop().run_in_executor(
-                _cleanup_pool,
-                partial(client.delete_file, file_id, timeout_seconds=timeout),
+            await run_blocking(
+                BlockingPool.CLEANUP,
+                client.delete_file,
+                file_id,
+                timeout_seconds=timeout,
             )
         outcome = "success"
     except TimeoutError:
