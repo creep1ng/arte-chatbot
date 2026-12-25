@@ -144,3 +144,14 @@ class TestSetupLogging:
         noisy_loggers = ["httpx", "httpcore", "openai", "botocore", "boto3", "urllib3"]
         for name in noisy_loggers:
             assert logging.getLogger(name).level == logging.WARNING
+
+    def test_suppresses_noisy_loggers_when_a_handler_already_exists(self) -> None:
+        """httpx stays quiet after basicConfig, as backend.main configures it."""
+        root = logging.getLogger()
+        root.handlers.clear()
+        root.addHandler(logging.NullHandler())
+        logging.getLogger("httpx").setLevel(logging.NOTSET)
+
+        setup_logging()
+
+        assert not logging.getLogger("httpx").isEnabledFor(logging.INFO)

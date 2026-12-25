@@ -4,6 +4,7 @@ Unit tests for the s3_client.py module.
 Tests the S3 client for downloading technical datasheets from AWS S3.
 """
 
+import logging
 import os
 from unittest.mock import patch, MagicMock
 
@@ -178,6 +179,42 @@ class TestS3DownloadPdf:
             client.download_pdf("test.pdf")
 
         assert "credentials" in str(exc_info.value).lower()
+
+
+@pytest.mark.parametrize("outcome", ["success", "client_error", "unexpected"])
+def test_download_logs_carry_no_path_bucket_or_exception_body(
+    outcome: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Datasheet paths, buckets and exception bodies never reach the logs."""
+    from botocore.exceptions import ClientError
+
+    mock_s3 = MagicMock()
+    if outcome == "success":
+        mock_s3.get_object.return_value = {
+            "Body": MagicMock(read=lambda: b"%PDF-1.4"),
+            "ContentLength": 8,
+        }
+    elif outcome == "client_error":
+        mock_s3.get_object.side_effect = ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": "body-secret"}}, "GetObject"
+        )
+    else:
+        mock_s3.get_object.side_effect = RuntimeError("body-secret")
+
+    client = S3Client(bucket_name="bucket-secret")
+    with (
+        patch("backend.app.s3_client.boto3") as mock_boto3,
+        caplog.at_level(logging.DEBUG, logger="backend.app.s3_client"),
+    ):
+        mock_boto3.client.return_value = mock_s3
+        if outcome == "success":
+            client.download_pdf("raw/paneles/path-secret.pdf")
+        else:
+            with pytest.raises(S3DownloadError):
+                client.download_pdf("raw/paneles/path-secret.pdf")
+
+    assert "S3 download" in caplog.text
+    assert "secret" not in caplog.text
 
 
 def test_catalog_propagates_optional_download_timeout() -> None:
