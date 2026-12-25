@@ -28,4 +28,6 @@ class TiktokenTokenCounter:
 
     def count(self, text: str) -> int:
         """Return the deterministic number of encoded tokens in ``text``."""
-        return len(self._encoding.encode(text))
+        # Customer text such as "<|endoftext|>" is plain text here, never a control
+        # token; without this, tiktoken raises ValueError for it.
+        return len(self._encoding.encode(text, disallowed_special=()))
