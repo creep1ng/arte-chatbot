@@ -12,7 +12,12 @@ import os
 import re
 import time
 import uuid
+from collections import deque
+from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from typing import Annotated, Any, Optional
 
 logging.basicConfig(
@@ -327,6 +332,15 @@ def _is_timeout_error(error: BaseException) -> bool:
     return False
 
 
+# These threads only wait on S3 and OpenAI, so they do not follow the CPU count
+# like the asyncio.to_thread pool (6 on Lambda), where parallel datasheets would
+# hold up other users. They start on demand.
+_upstream_pool = ThreadPoolExecutor(max_workers=32, thread_name_prefix="upstream")
+# Deletes never queue behind slow calls: that wait used up the cleanup reserve
+# and left files behind.
+_cleanup_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="file-cleanup")
+
+
 async def _bounded(
     deadline: RequestDeadline,
     operation: str,
@@ -341,7 +355,9 @@ async def _bounded(
         kwargs["timeout_seconds"] = allocation
     try:
         async with asyncio.timeout(allocation):
-            return await asyncio.to_thread(function, *args, **kwargs)
+            return await asyncio.get_running_loop().run_in_executor(
+                _upstream_pool, partial(function, *args, **kwargs)
+            )
     except Exception as error:
         if not _is_timeout_error(error):
             raise
@@ -366,8 +382,9 @@ async def _cleanup_file(
         if timeout <= 0:
             raise TimeoutError
         async with asyncio.timeout(timeout):
-            await asyncio.to_thread(
-                client.delete_file, file_id, timeout_seconds=timeout
+            await asyncio.get_running_loop().run_in_executor(
+                _cleanup_pool,
+                partial(client.delete_file, file_id, timeout_seconds=timeout),
             )
         outcome = "success"
     except TimeoutError:
@@ -951,6 +968,60 @@ async def _process_leer_ficha_tecnica(
 _process_tool_call = _process_leer_ficha_tecnica
 
 
+@dataclass(frozen=True)
+class _ToolOutcome:
+    """What one finished tool call contributes to the turn."""
+
+    result: dict[str, Any]
+    file_response: Optional[LLMResponse] = None
+    source_paths: list[str] = field(default_factory=list)
+
+
+# In the lab 4 datasheets took 6.9 s with 4 at once, 12 s with 2 or 3, and no
+# less with more.
+MAX_PARALLEL_TOOL_CALLS = 4
+
+
+async def _run_tool_calls(
+    tool_calls: list[dict[str, Any]],
+    run_tool_call: Callable[[dict[str, Any]], Awaitable[_ToolOutcome]],
+) -> tuple[list[_ToolOutcome], Optional[BaseException]]:
+    """Run the tool calls of one model turn concurrently, up to a cap.
+
+    Every started call settles before this returns, also when a sibling fails
+    or the request is cancelled, so each one deletes the file it uploaded.
+
+    Args:
+        tool_calls: The tool calls, in the order the model asked for them.
+        run_tool_call: Runs one call. It only raises to abort the turn.
+
+    Returns:
+        Tuple of (finished outcomes in the model's order, error that aborts the
+        turn or None). No further call starts after such an error.
+    """
+    outcomes: list[Optional[_ToolOutcome]] = [None] * len(tool_calls)
+    queue = deque(enumerate(tool_calls))
+
+    async def work() -> None:
+        try:
+            while queue:
+                index, tool_call = queue.popleft()
+                outcomes[index] = await run_tool_call(tool_call)
+        except BaseException:
+            queue.clear()
+            raise
+
+    workers = min(len(tool_calls), MAX_PARALLEL_TOOL_CALLS)
+    # return_exceptions makes gather wait for every worker, even if cancelled.
+    errors = await asyncio.gather(
+        *(work() for _ in range(workers)), return_exceptions=True
+    )
+    return (
+        [outcome for outcome in outcomes if outcome is not None],
+        next((error for error in errors if error is not None), None),
+    )
+
+
 async def _process_chat_message(
     session_id: str,
     message: str,
@@ -1323,7 +1394,7 @@ async def _process_chat_message(
             tool_results: list[dict[str, Any]] = []
             direct_file_response_texts: list[str] = []
 
-            for tool_call in tool_calls:
+            async def run_tool_call(tool_call: dict[str, Any]) -> _ToolOutcome:
                 function_name = tool_call.get("function", {}).get("name")
                 tool_call_id = tool_call.get("id", "")
                 arguments = _parse_tool_arguments(tool_call)
@@ -1348,7 +1419,7 @@ async def _process_chat_message(
                             iteration=iteration,
                             pass_timeout=True,
                         )
-                        tool_results.append(
+                        return _ToolOutcome(
                             {
                                 "tool_call_id": tool_call_id,
                                 "function_name": function_name,
@@ -1372,22 +1443,15 @@ async def _process_chat_message(
                             deadline=deadline,
                             request_id=request_id,
                         )
-                        acc_input_tokens += ficha_response.input_tokens
-                        acc_output_tokens += ficha_response.output_tokens
-                        acc_total_tokens += ficha_response.total_tokens
-
-                        source_docs.extend(
-                            [SourceDocument(ruta=ruta) for ruta in new_source_docs]
-                        )
-                        direct_file_response_texts.append(ficha_response.text)
-
-                        tool_results.append(
+                        return _ToolOutcome(
                             {
                                 "tool_call_id": tool_call_id,
                                 "function_name": function_name,
                                 "content": ficha_response.text,
                                 "success": True,
-                            }
+                            },
+                            file_response=ficha_response,
+                            source_paths=new_source_docs,
                         )
 
                     else:
@@ -1397,7 +1461,7 @@ async def _process_chat_message(
                             request_id,
                             session_id,
                         )
-                        tool_results.append(
+                        return _ToolOutcome(
                             {
                                 "tool_call_id": tool_call_id,
                                 "function_name": function_name,
@@ -1414,7 +1478,7 @@ async def _process_chat_message(
                         function_name,
                         type(e).__name__,
                     )
-                    tool_results.append(
+                    return _ToolOutcome(
                         {
                             "tool_call_id": tool_call_id,
                             "function_name": function_name,
@@ -1434,7 +1498,7 @@ async def _process_chat_message(
                         function_name,
                         type(e).__name__,
                     )
-                    tool_results.append(
+                    return _ToolOutcome(
                         {
                             "tool_call_id": tool_call_id,
                             "function_name": function_name,
@@ -1452,7 +1516,7 @@ async def _process_chat_message(
                         function_name,
                         type(e).__name__,
                     )
-                    tool_results.append(
+                    return _ToolOutcome(
                         {
                             "tool_call_id": tool_call_id,
                             "function_name": function_name,
@@ -1467,7 +1531,7 @@ async def _process_chat_message(
                         function_name,
                         type(e).__name__,
                     )
-                    tool_results.append(
+                    return _ToolOutcome(
                         {
                             "tool_call_id": tool_call_id,
                             "function_name": function_name,
@@ -1478,6 +1542,20 @@ async def _process_chat_message(
                             "success": False,
                         }
                     )
+
+            outcomes, tool_error = await _run_tool_calls(tool_calls, run_tool_call)
+            for outcome in outcomes:
+                tool_results.append(outcome.result)
+                if outcome.file_response is not None:
+                    acc_input_tokens += outcome.file_response.input_tokens
+                    acc_output_tokens += outcome.file_response.output_tokens
+                    acc_total_tokens += outcome.file_response.total_tokens
+                    direct_file_response_texts.append(outcome.file_response.text)
+                source_docs.extend(
+                    [SourceDocument(ruta=ruta) for ruta in outcome.source_paths]
+                )
+            if tool_error is not None:
+                raise tool_error
 
             direct_file_response_text = "\n\n".join(
                 text.strip() for text in direct_file_response_texts if text.strip()
