@@ -27,6 +27,7 @@ from tiktoken.load import load_tiktoken_bpe
 from backend.app import token_counter
 from backend.app.auth import verify_api_key
 from backend.app.request_deadline import RequestDeadline
+from backend.app.session import session_manager
 from backend.main import app
 from backend.tests.conftest import make_llm_response
 
@@ -208,3 +209,34 @@ def test_import_without_a_bundle_keeps_the_default_cache(
     runpy.run_path(shutil.copy(token_counter.__file__, tmp_path / "token_counter.py"))
 
     assert "TIKTOKEN_CACHE_DIR" not in os.environ
+
+
+@pytest.mark.asyncio
+async def test_hung_background_work_does_not_delay_history_selection(
+    encoding_file: Path,
+) -> None:
+    """History selection does not queue behind the asyncio default threads."""
+    token_counter.use_bundled_encodings(encoding_file)
+    release, selected = threading.Event(), asyncio.Event()
+    loop = asyncio.get_running_loop()
+    select = session_manager.get_budgeted_context
+
+    def spy(**kwargs: Any) -> Any:
+        loop.call_soon_threadsafe(selected.set)
+        return select(**kwargs)
+
+    hung = [asyncio.create_task(asyncio.to_thread(release.wait)) for _ in range(40)]
+    await asyncio.sleep(0.05)
+    answer = make_llm_response(text="[INTENT: FAQ] Hola")
+    with (
+        patch(LLM_CALL, return_value=answer),
+        patch.object(session_manager, "get_budgeted_context", side_effect=spy),
+    ):
+        async with _client() as client:
+            chat = asyncio.create_task(_chat(client, message="Hola"))
+            try:
+                await asyncio.wait_for(selected.wait(), 2)
+            finally:
+                release.set()
+                await asyncio.gather(*hung)
+                await chat
