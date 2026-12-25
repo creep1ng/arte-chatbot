@@ -20,6 +20,7 @@ import zipfile
 
 DEFAULT_OUTPUT = Path("dist/lambda/backend.zip")
 SOURCE_DIRECTORIES = ("backend", "rag")
+TOKENIZER_CACHE_PATH = Path("backend/app/tiktoken_cache")
 EXCLUDED_DIR_NAMES = {
     "__pycache__",
     ".git",
@@ -83,6 +84,7 @@ def build_package(
         for directory in SOURCE_DIRECTORIES:
             _copy_source_tree(project_root / directory, package_root / directory)
 
+        _bundle_tokenizer(project_root, package_root / TOKENIZER_CACHE_PATH)
         _write_zip(package_root, output_path)
 
     findings = scan_package(output_path)
@@ -239,6 +241,11 @@ def _copy_source_tree(source: Path, destination: Path) -> None:
         return ignored
 
     shutil.copytree(source, destination, ignore=ignore)
+
+
+def _bundle_tokenizer(project_root: Path, target: Path) -> None:
+    script = project_root / "scripts" / "bundle_tokenizer.py"
+    _run([sys.executable, str(script), str(target)], cwd=project_root)
 
 
 def _write_zip(source_root: Path, output_path: Path) -> None:

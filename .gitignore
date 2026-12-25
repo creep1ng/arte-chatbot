@@ -223,3 +223,6 @@ marimo/_lsp/
 __marimo__/
 
 .kilocode/mcp.json
+
+# Tokenizer encodings bundled at build time (scripts/bundle_tokenizer.py)
+backend/app/tiktoken_cache/

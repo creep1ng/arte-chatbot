@@ -30,6 +30,11 @@ RUN uv venv && \
 # Add venv to PATH
 ENV PATH="/app/.venv/bin:$PATH"
 
+# Ship the tokenizer encodings, so the running app never downloads them
+COPY scripts/bundle_tokenizer.py ./scripts/
+COPY backend/app/model_capabilities.py ./backend/app/
+RUN python scripts/bundle_tokenizer.py backend/app/tiktoken_cache
+
 # Copy application code
 COPY backend/ ./backend/
 COPY rag/ ./rag/

@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import zipfile
 
@@ -14,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from build_lambda_package import (
     assert_sha256,
+    build_package,
     dependency_install_command,
     scan_package,
     sha256_file,
@@ -23,6 +28,50 @@ from lambda_rollback import (
     rollback_lambda_alias,
 )
 from lambda_smoke import SmokeConfig, run_smoke
+
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture
+def fake_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Tiny project whose model uses a local encoding, loaded by real tiktoken."""
+    root = tmp_path / "project"
+    encoding = root / "small.tiktoken"
+    registry = "from types import SimpleNamespace\n"
+    registry += "MODEL_CAPABILITIES = {'m': SimpleNamespace(encoding='small')}\n"
+    files = {
+        "backend/__init__.py": "",
+        "backend/main.py": "ANSWER = 42\n",
+        "backend/app/__init__.py": "",
+        "backend/app/model_capabilities.py": registry,
+        "rag/__init__.py": "",
+        "small.tiktoken": "".join(
+            f"{base64.b64encode(bytes([byte])).decode()} {byte}\n"
+            for byte in range(256)
+        ),
+    }
+    for name, content in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    (root / "scripts").mkdir()
+    shutil.copy(REPOSITORY_ROOT / "scripts/bundle_tokenizer.py", root / "scripts")
+
+    # tiktoken discovers encodings in the tiktoken_ext namespace package.
+    plugin = tmp_path / "plugin/tiktoken_ext/small.py"
+    plugin.parent.mkdir(parents=True)
+    digest = hashlib.sha256(encoding.read_bytes()).hexdigest()
+    plugin.write_text(
+        "from tiktoken.load import load_tiktoken_bpe\n"
+        "def small():\n"
+        f"    ranks = load_tiktoken_bpe({str(encoding)!r}, {digest!r})\n"
+        "    return {'name': 'small', 'pat_str': '.', 'mergeable_ranks': ranks,\n"
+        "            'special_tokens': {}}\n"
+        "ENCODING_CONSTRUCTORS = {'small': small}\n"
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "plugin"))
+    return root
 
 
 class FakeHttpClient:
@@ -142,6 +191,35 @@ def test_dependency_install_uses_uv_pip_target_for_uv_run_compatibility(
     assert sys.executable in command
     assert "--target" in command
     assert str(package_root) in command
+
+
+def test_package_ships_the_verified_encoding(
+    fake_project: Path, tmp_path: Path
+) -> None:
+    """Lambda must not download the tokenizer."""
+    package_path = tmp_path / "package.zip"
+    build_package(fake_project, package_path, include_dependencies=False)
+
+    encoding = fake_project / "small.tiktoken"
+    cache_name = hashlib.sha1(str(encoding).encode()).hexdigest()
+    with zipfile.ZipFile(package_path) as archive:
+        cached = archive.read(f"backend/app/tiktoken_cache/{cache_name}")
+        assert cached == encoding.read_bytes()
+    assert scan_package(package_path) == []
+
+
+def test_package_build_fails_when_the_encoding_does_not_match_its_hash(
+    fake_project: Path, tmp_path: Path
+) -> None:
+    """A corrupted download must stop the build instead of shipping."""
+    with (fake_project / "small.tiktoken").open("a") as encoding:
+        encoding.write("corrupted\n")
+
+    with pytest.raises(subprocess.CalledProcessError):
+        build_package(
+            fake_project, tmp_path / "package.zip", include_dependencies=False
+        )
+    assert not (tmp_path / "package.zip").exists()
 
 
 def test_smoke_rejects_staging_when_base_url_matches_production() -> None:

@@ -145,7 +145,7 @@ Operators do not set these directly in GitHub. Terraform creates them on the Lam
 |---|---|
 | Lint | Ruff, format check, dependency audit, syntax check. |
 | Tests | Targeted Lambda/runtime/state/delivery tests run before packaging. |
-| Package | `uv run python scripts/build_lambda_package.py` builds `dist/lambda/backend.zip` with the same Python minor version as the Terraform Lambda runtime. |
+| Package | `uv run python scripts/build_lambda_package.py` builds `dist/lambda/backend.zip` with the same Python minor version as the Terraform Lambda runtime. It needs internet access: it ships the tiktoken encoding file (checked against its hash). |
 | Package scan | The zip is scanned for `.env`, `.env.deploy`, `.aws`, credentials, and obvious plaintext secret markers. |
 | PR preview deploy | On same-repository PRs with `LAMBDA_PREVIEW_ENABLED=true`, OIDC assumes `AWS_PREVIEW_DEPLOY_ROLE_ARN` and applies `infra/terraform/envs/pr-preview` with state key `lambda-previews/pr-<number>/terraform.tfstate`. |
 | PR preview smoke | Direct endpoint validates `/health`, `/chat`, File Inputs/source docs, DynamoDB rows, optional IAM-denied probe, and production URL isolation. The job reads the chat API key from the same `CHAT_API_KEY` ARN configured in the `LAMBDA_PREVIEW_RUNTIME_SECRET_ARNS_JSON` GitHub Secret; no duplicate GitHub plaintext key is required. |
