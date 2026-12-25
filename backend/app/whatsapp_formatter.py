@@ -29,12 +29,29 @@ _RE_INLINE_CODE = re.compile(r"`([^`\n]+)`")
 _RE_HEADINGS = re.compile(r"^#{1,3}\s+(.+)$", re.MULTILINE)
 _RE_BOLD = re.compile(r"\*\*(.+?)\*\*")
 _RE_STRIKETHROUGH = re.compile(r"~~(.+?)~~")
-_RE_LINKS = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+# Group 2 is set only for a whole link. Otherwise the text up to the next "]" is
+# consumed unchanged: no later "[" in it can start a link, and retrying is quadratic.
+_RE_LINKS = re.compile(r"\[([^\]]+)(?:\]\([^)]+(\)))?")
 _RE_HORIZONTAL_RULES = re.compile(r"^[-*]{3,}\s*$", re.MULTILINE)
 _RE_BLOCKQUOTES = re.compile(r"^>\s?(.+)$", re.MULTILINE)
 _RE_UNORDERED_LISTS = re.compile(r"^[\-\*]\s+(.+)$", re.MULTILINE)
 _RE_ORDERED_LISTS = re.compile(r"^(\d+)\.\s+(.+)$", re.MULTILINE)
 _RE_SINGLE_STAR_ITALIC = re.compile(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)")
+
+
+def _strip_link_urls(text: str) -> str:
+    """Replace each [text](url) with its text, in linear time.
+
+    Args:
+        text: Text that may contain markdown links.
+
+    Returns:
+        The text without link URLs.
+    """
+    # A link needs a ")": past the last one, "[a](" repeated would rescan to the end.
+    end = text.rfind(")") + 1
+    linked = _RE_LINKS.sub(lambda m: m[1] if m[2] else m[0], text[:end])
+    return linked + text[end:]
 
 
 def format_for_whatsapp(text: str) -> str:
@@ -74,7 +91,7 @@ def format_for_whatsapp(text: str) -> str:
     text = _RE_STRIKETHROUGH.sub(r"~\1~", text)
 
     # 7. Links [text](url) → text (strip URL)
-    text = _RE_LINKS.sub(r"\1", text)
+    text = _strip_link_urls(text)
 
     # 8. Horizontal rules → remove line
     text = _RE_HORIZONTAL_RULES.sub("", text)

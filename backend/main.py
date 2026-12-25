@@ -968,12 +968,13 @@ async def _process_chat_message(
     request_start = time.time()
     fence = {"generation_id": processing_generation, "lease_token": processing_token}
 
-    logger.debug(
-        "Incoming request: request_id=%s, session_id=%s, message_preview=%s",
-        request_id,
-        session_id,
-        redact_text(message)[:100],
-    )
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            "Incoming request: request_id=%s, session_id=%s, message_preview=%s",
+            request_id,
+            session_id,
+            redact_text(message)[:100],
+        )
 
     # Infer from the first turn and recalibrate once on the second user message.
     existing_profile = session_manager.get_user_profile(session_id)
@@ -1067,12 +1068,13 @@ async def _process_chat_message(
     history = session_manager.get_history(session_id)
     expanded_query = expand_query_with_context(message, history)
 
-    logger.debug(
-        "Query expandida: original='%s', expandida='%s', session_id=%s",
-        redact_text(message)[:100],
-        redact_text(expanded_query)[:100],
-        session_id,
-    )
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            "Query expandida: original='%s', expandida='%s', session_id=%s",
+            redact_text(message)[:100],
+            redact_text(expanded_query)[:100],
+            session_id,
+        )
 
     source_docs: list[SourceDocument] = []
 
