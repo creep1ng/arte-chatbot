@@ -225,14 +225,15 @@ class LLMClient:
                 f"Contexto de la conversación:\n{context}\n\nPregunta actual: {message}"
             )
 
-        logger.debug(
-            "LLM call with tools: model=%s, session_id=%s, message_preview=%s, "
-            "num_tools=%d",
-            self.model,
-            session_id,
-            redact_text(message)[:100],
-            len(tools),
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "LLM call with tools: model=%s, session_id=%s, message_preview=%s, "
+                "num_tools=%d",
+                self.model,
+                session_id,
+                redact_text(message)[:100],
+                len(tools),
+            )
 
         try:
             request_client = self.openai_client

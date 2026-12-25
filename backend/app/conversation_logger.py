@@ -16,19 +16,34 @@ from backend.app.s3_client import S3Client
 
 logger = logging.getLogger(__name__)
 
+_REDACTED = "[REDACTED]"
+
+# Same matches as r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", in linear time:
+# that one retries at every word boundary of a long run without "@"; here each run is
+# tried once, from its start. Group 1 precedes the run's first boundary and is kept.
+# Group 2 is the address plus any glued to it ("a@x.com-b@y.com"), which the lookbehind
+# alone would skip and leave exposed.
+_EMAIL_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9._%+-])((?:\B[A-Za-z0-9._%+-])*+)"
+    r"((?:[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b)+)"
+)
 _REDACTION_PATTERNS = [
-    re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
     re.compile(r"\b(?:\+?\d[\d .()/-]{7,}\d)\b"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
     re.compile(r"(?i)\b(api[_-]?key|token|password|secret)\s*[:=]\s*\S+"),
 ]
 
 
+def _redact_emails(match: re.Match[str]) -> str:
+    """Return the replacement for a run of adjacent emails, one mark per address."""
+    return match[1] + _REDACTED * match[2].count("@")
+
+
 def redact_text(text: str) -> str:
     """Redact common sensitive values before writing logs."""
-    redacted = text
+    redacted = _EMAIL_PATTERN.sub(_redact_emails, text)
     for pattern in _REDACTION_PATTERNS:
-        redacted = pattern.sub("[REDACTED]", redacted)
+        redacted = pattern.sub(_REDACTED, redacted)
     return redacted
 
 

@@ -160,8 +160,9 @@ def _extract_specificity_score(text: str) -> float:
 
     # Check for specific model numbers and numbers with units
     has_model_number = bool(re.search(r"\b\d{2,4}[wW]\b", text))  # e.g., 460W, 300W
-    has_temperature = bool(re.search(r"\d+\s*°?[cC]\b", text))  # e.g., 25°C
-    has_other_values = bool(re.search(r"\d+\.\d+", text))  # e.g., 0.8
+    # One digit is enough for a yes/no answer; "\d+" is quadratic on long digit runs.
+    has_temperature = bool(re.search(r"\d\s*°?[cC]\b", text))  # e.g., 25°C
+    has_other_values = bool(re.search(r"\d\.\d", text))  # e.g., 0.8
     has_parameter_name = bool(
         re.search(
             r"\b(?:voc|isc|vmp|imp|pmpp|eficiencia|degradaci[oó]n|garant[íi]a)\b",
