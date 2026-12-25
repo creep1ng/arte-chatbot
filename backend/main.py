@@ -83,6 +83,7 @@ from backend.app.message_splitter import process_split_messages
 from backend.app.request_deadline import RequestDeadline, RequestDeadlineExceeded
 from backend.app.s3_client import S3Client, S3DownloadError
 from backend.app.schemas import LLMResponse, SourceDocument
+from backend.app.search_results import SearchFilters, format_search_results
 from backend.app.security import (
     bind_or_validate_session,
     check_rate_limit,
@@ -612,26 +613,20 @@ def _handle_buscar_producto_tool(
                 False,
             )
 
-        # Format results for the LLM
-        lines = [
-            f"Se encontraron {len(results)} producto(s) en la categoría '{categoria}':\n"
-        ]
-
-        for product in results:
-            lines.append(f"\n## {product.nombre_comercial} ({product.fabricante})")
-            if product.descripcion:
-                lines.append(f"Descripción: {product.descripcion}")
-            lines.append("Modelos disponibles:")
-            for variante in product.variantes:
-                modelo = getattr(variante, "modelo", None) or "Sin nombre"
-                params = getattr(variante, "parametros_clave", None) or {}
-                params_str = ", ".join(f"{k}: {v}" for k, v in params.items())
-                lines.append(f"  - {modelo} ({params_str})")
-            lines.append(
-                f"  → Para ver más detalles, usa leer_ficha_tecnica con ruta_s3: {product.ruta_s3}"
-            )
-
-        return ("\n".join(lines), False)
+        output = format_search_results(
+            results,
+            SearchFilters(
+                categoria=categoria,
+                fabricante=fabricante,
+                capacidad_min=capacidad_min,
+                capacidad_max=capacidad_max,
+                tipo=tipo,
+                modelo_contiene=modelo_contiene,
+            ),
+            max_products=settings.search_max_products,
+            max_variants=settings.search_max_variants_per_product,
+        )
+        return output, False
 
     except CatalogError as e:
         logger.error("Catalog error in buscar_producto: error=%s", e)
@@ -696,26 +691,19 @@ def _process_buscar_producto(
                 "al equipo de ventas de Arte Soluciones Energéticas."
             )
 
-        # Format results for the LLM
-        lines = [
-            f"Se encontraron {len(results)} producto(s) en la categoría '{categoria}':\n"
-        ]
-
-        for product in results:
-            lines.append(f"\n## {product.nombre_comercial} ({product.fabricante})")
-            if product.descripcion:
-                lines.append(f"Descripción: {product.descripcion}")
-            lines.append("Modelos disponibles:")
-            for variante in product.variantes:
-                modelo = getattr(variante, "modelo", None) or "Sin nombre"
-                params = getattr(variante, "parametros_clave", None) or {}
-                params_str = ", ".join(f"{k}: {v}" for k, v in params.items())
-                lines.append(f"  - {modelo} ({params_str})")
-            lines.append(
-                f"  → Para ver más detalles, usa leer_ficha_tecnica con ruta_s3: {product.ruta_s3}"
-            )
-
-        return "\n".join(lines)
+        return format_search_results(
+            results,
+            SearchFilters(
+                categoria=categoria,
+                fabricante=fabricante,
+                capacidad_min=capacidad_min,
+                capacidad_max=capacidad_max,
+                tipo=tipo,
+                modelo_contiene=modelo_contiene,
+            ),
+            max_products=settings.search_max_products,
+            max_variants=settings.search_max_variants_per_product,
+        )
 
     except CatalogError as e:
         logger.error(
