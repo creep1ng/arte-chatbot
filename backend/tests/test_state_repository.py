@@ -26,12 +26,29 @@ from backend.app.state_repository import (
 )
 
 
+class FakeDynamoDBClient:
+    """Low-level client view of a fake table; requires its name like the real one."""
+
+    def __init__(self, table: "FakeDynamoDBTable") -> None:
+        self._table = table
+
+    def transact_write_items(self, **kwargs: Any) -> None:
+        self._table.transact_write_items(**kwargs)
+
+    def __getattr__(self, operation: str) -> Callable[..., Any]:
+        def call(*, TableName: str, **kwargs: Any) -> Any:
+            assert TableName == self._table.name
+            return getattr(self._table, operation)(**kwargs)
+
+        return call
+
+
 class FakeDynamoDBTable:
     """Small in-memory DynamoDB Table fake for repository unit tests."""
 
     def __init__(self, query_page_size: int | None = None) -> None:
         self.name = "test-table"
-        self.meta = SimpleNamespace(client=self)
+        self.meta = SimpleNamespace(client=FakeDynamoDBClient(self))
         self.transaction_failure: dict[str, Any] | None = None
         self.items: dict[tuple[str, str], dict[str, Any]] = {}
         self.query_calls: list[dict[str, Any]] = []

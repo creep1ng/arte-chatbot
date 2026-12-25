@@ -57,6 +57,13 @@ class _FrozenModel(BaseModel):
     model_config = ConfigDict(frozen=True)
 
 
+class SessionMetadata(_FrozenModel):
+    """Ownership and profile stored for a session."""
+
+    owner: Optional[str] = None
+    profile: Optional[str] = None
+
+
 class ProcessingLease(_FrozenModel):
     """Tokenized ownership of buffer processing until a UTC instant."""
 
@@ -131,6 +138,12 @@ class ChatbotStateRepository(Protocol):
 
     def get_session(self, session_id: str, max_turns: int = 20) -> SessionState:
         """Return persisted session state with at most the latest turns."""
+
+    def get_session_metadata(self, session_id: str) -> SessionMetadata:
+        """Return the owner and profile, both ``None`` for unknown sessions."""
+
+    def get_turns(self, session_id: str, max_turns: int) -> list[ChatTurn]:
+        """Return at most the latest turns in chronological order."""
 
     def append_turn(self, session_id: str, turn: ChatTurn, **_: Optional[str]) -> None:
         """Append one conversation turn."""
